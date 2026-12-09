@@ -15,10 +15,15 @@
 // Авторизация (для ChatGPT): ChatGPT-коннектор умеет только OAuth/без
 // авторизации — своего Bearer-заголовка не вписать. Поверх того же
 // portal_mcp_token сделан минимальный OAuth 2.1 (authorization code + PKCE):
-// /.well-known/oauth-authorization-server, /register (DCR), /authorize
-// (HTML-форма с ключом портала), /token. Код авторизации — самодостаточный
-// подписанный блок (HMAC-SHA256 на cron_sync_secret), без хранения в базе.
-// Итоговый access_token, который получает ChatGPT, — тот же portal_mcp_token:
+// /.well-known/oauth-authorization-server, /register (DCR), /authorize,
+// /token. Страница с полем ключа — на портале (app/mcp-auth, Vercel), не
+// здесь: Supabase Edge подменяет любой "страничный" Content-Type на
+// text/plain (анти-фишинг), а обычная страница Next.js этим не ограничена.
+// /authorize в этой функции только проверяет redirect_uri/PKCE/ключ и
+// редиректит: на AUTH_PAGE с error=1 при ошибке, на redirect_uri клиента с
+// кодом при успехе. Код авторизации — самодостаточный подписанный блок
+// (HMAC-SHA256 на cron_sync_secret), без хранения в базе. Итоговый
+// access_token, который получает ChatGPT, — тот же portal_mcp_token:
 // проверка на основном эндпоинте не меняется и не дублируется.
 //
 // Инструменты v1 — ТОЛЬКО чтение, без зарплат и персональных данных
@@ -621,6 +626,12 @@ async function handleRpc(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
 // маршрутизация ниже матчится по суффиксу пути, а не по полному URL).
 const FUNCTION_BASE = "https://qxskwitgffjtudnaxczv.supabase.co/functions/v1/portal-mcp";
 const ISSUER = FUNCTION_BASE;
+// Страница ввода ключа — на портале (Vercel), не в самой функции: Supabase
+// Edge Functions принудительно подменяют любой "страничный" Content-Type
+// (text/html, application/xhtml+xml, application/xml — проверено) на
+// text/plain, анти-фишинг платформы. На обычной странице Next.js такого
+// ограничения нет.
+const AUTH_PAGE = "https://redman-payroll-portal.vercel.app/mcp-auth";
 const AUTH_CODE_TTL_SECONDS = 600;
 // Клиенты ChatGPT не валидируются по client_id (регистрацию мы не храним),
 // но значение должно быть стабильным и похожим на uuid.
@@ -634,19 +645,6 @@ function jsonResponse(body: unknown, status: number): Response {
   return new Response(JSON.stringify(body, null, 2), {
     status,
     headers: corsAnd({ "Content-Type": "application/json; charset=utf-8" }),
-  });
-}
-
-function htmlResponse(body: string, status: number): Response {
-  // Supabase Edge принудительно заменяет и text/html, и application/xhtml+xml
-  // на text/plain (анти-фишинг платформы на *.supabase.co режет любой
-  // Content-Type, который можно отрендерить как страницу). application/xml
-  // фильтр уже не трогает, а браузер всё равно показывает содержимое как
-  // страницу, если корневой элемент — html, поэтому форма ниже написана
-  // валидным XHTML (все теги закрыты, у булевых атрибутов явное значение).
-  return new Response(body, {
-    status,
-    headers: corsAnd({ "Content-Type": "application/xml; charset=utf-8" }),
   });
 }
 
@@ -748,7 +746,7 @@ function handleAuthServerMetadata(): Response {
   return jsonResponse(
     {
       issuer: ISSUER,
-      authorization_endpoint: `${FUNCTION_BASE}/authorize`,
+      authorization_endpoint: AUTH_PAGE,
       token_endpoint: `${FUNCTION_BASE}/token`,
       registration_endpoint: `${FUNCTION_BASE}/register`,
       response_types_supported: ["code"],
@@ -789,85 +787,20 @@ async function handleRegister(req: Request): Promise<Response> {
 
 // ------------------------------------------------------------------- authorize
 
-function escapeHtml(s: string): string {
-  return s
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
-}
-
-function renderAuthorizeForm(p: {
-  responseType: string;
-  clientId: string;
-  redirectUri: string;
-  state: string;
-  codeChallenge: string;
-  codeChallengeMethod: string;
-  scope: string;
-  error?: string;
-}): string {
-  return `<!DOCTYPE html>
-<html lang="ru"><head><meta charset="utf-8" />
-<meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>Подключение MOI Portal</title>
-<style>
-  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 420px;
-    margin: 64px auto; padding: 0 20px; color: #1a1a1a; }
-  h1 { font-size: 20px; margin: 0 0 8px; }
-  p.lead { color: #555; font-size: 14px; line-height: 1.4; }
-  label { display: block; font-size: 14px; margin: 18px 0 6px; }
-  input[type=password] { width: 100%; padding: 10px 12px; font-size: 15px; box-sizing: border-box;
-    border: 1px solid #ccc; border-radius: 6px; }
-  button { width: 100%; padding: 11px; font-size: 15px; background: #1a7f37; color: #fff;
-    border: none; border-radius: 6px; cursor: pointer; margin-top: 18px; }
-  button:hover { background: #156a2e; }
-  .error { color: #b42318; font-size: 14px; margin-top: 10px; }
-</style></head>
-<body>
-  <h1>Подключение MOI Portal</h1>
-  <p class="lead">Приложение запрашивает доступ к данным портала только для чтения
-    (остатки по складам, продажи блюд, рестораны). Зарплаты и личные данные сотрудников
-    не передаются.</p>
-  <form method="POST">
-    <label>Ключ доступа портала
-      <input type="password" name="key" autocomplete="off" autofocus="autofocus" required="required" />
-    </label>
-    <input type="hidden" name="response_type" value="${escapeHtml(p.responseType)}" />
-    <input type="hidden" name="client_id" value="${escapeHtml(p.clientId)}" />
-    <input type="hidden" name="redirect_uri" value="${escapeHtml(p.redirectUri)}" />
-    <input type="hidden" name="state" value="${escapeHtml(p.state)}" />
-    <input type="hidden" name="code_challenge" value="${escapeHtml(p.codeChallenge)}" />
-    <input type="hidden" name="code_challenge_method" value="${escapeHtml(p.codeChallengeMethod)}" />
-    <input type="hidden" name="scope" value="${escapeHtml(p.scope)}" />
-    <button type="submit">Разрешить</button>
-  </form>
-  ${p.error ? `<p class="error">${escapeHtml(p.error)}</p>` : ""}
-</body></html>`;
-}
-
 async function handleAuthorize(req: Request, url: URL): Promise<Response> {
   if (req.method === "GET") {
-    const q = url.searchParams;
-    const redirectUri = q.get("redirect_uri") ?? "";
-    const codeChallenge = q.get("code_challenge") ?? "";
-    const codeChallengeMethod = q.get("code_challenge_method") ?? "";
+    // Основной путь теперь другой: authorization_endpoint в discovery сразу
+    // указывает на AUTH_PAGE (страница на портале, см. app/mcp-auth). Этот
+    // GET остаётся как совместимость — если клиент уже закэшировал старые
+    // метаданные с authorization_endpoint на самой функции, просто
+    // перекидываем на AUTH_PAGE со всеми теми же query-параметрами.
+    const redirectUri = url.searchParams.get("redirect_uri") ?? "";
     if (!isAllowedRedirect(redirectUri)) {
       return textResponse("Недопустимый redirect_uri.", 400);
     }
-    if (!codeChallenge || codeChallengeMethod !== "S256") {
-      return textResponse("Нужен PKCE: code_challenge_method=S256.", 400);
-    }
-    const html = renderAuthorizeForm({
-      responseType: q.get("response_type") ?? "code",
-      clientId: q.get("client_id") ?? "",
-      redirectUri,
-      state: q.get("state") ?? "",
-      codeChallenge,
-      codeChallengeMethod,
-      scope: q.get("scope") ?? "",
-    });
-    return htmlResponse(html, 200);
+    const target = new URL(AUTH_PAGE);
+    url.searchParams.forEach((value, key) => target.searchParams.set(key, value));
+    return new Response(null, { status: 302, headers: corsAnd({ Location: target.toString() }) });
   }
 
   if (req.method === "POST") {
@@ -896,17 +829,19 @@ async function handleAuthorize(req: Request, url: URL): Promise<Response> {
     }
 
     if (!presentedKey || presentedKey !== expectedToken) {
-      const html = renderAuthorizeForm({
-        responseType,
-        clientId,
-        redirectUri,
-        state,
-        codeChallenge,
-        codeChallengeMethod,
-        scope,
-        error: "Неверный ключ доступа. Попробуйте снова.",
-      });
-      return htmlResponse(html, 200);
+      // Неверный ключ — назад на страницу портала с тем же набором
+      // параметров и флагом error=1: форма покажет сообщение, можно
+      // попробовать снова без повторного похода через discovery/register.
+      const back = new URL(AUTH_PAGE);
+      back.searchParams.set("response_type", responseType);
+      back.searchParams.set("client_id", clientId);
+      back.searchParams.set("redirect_uri", redirectUri);
+      back.searchParams.set("state", state);
+      back.searchParams.set("code_challenge", codeChallenge);
+      back.searchParams.set("code_challenge_method", codeChallengeMethod);
+      back.searchParams.set("scope", scope);
+      back.searchParams.set("error", "1");
+      return new Response(null, { status: 302, headers: corsAnd({ Location: back.toString() }) });
     }
 
     let cronSecret: string;

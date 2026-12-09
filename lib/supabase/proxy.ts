@@ -34,9 +34,13 @@ export async function updateSession(request: NextRequest) {
   // Страница установки пароля по приглашению: токены приходят в #hash,
   // сессии в cookie ещё нет — пускаем без авторизации.
   const isSetPasswordPage = pathname.startsWith("/auth/set-password");
+  // Страница ввода ключа для OAuth-подключения ChatGPT к MCP-серверу
+  // (portal-mcp/docs/MCP-CONNECT.md): её открывает ChatGPT до всякого входа
+  // в портал, авторизация там своя (ключ MCP, не портала) — пускаем без сессии.
+  const isMcpAuthPage = pathname.startsWith("/mcp-auth");
   const isPublicAsset = pathname.startsWith("/_next") || pathname === "/favicon.ico";
 
-  if (!isAuthenticated && !isLoginPage && !isSetPasswordPage && !isPublicAsset) {
+  if (!isAuthenticated && !isLoginPage && !isSetPasswordPage && !isMcpAuthPage && !isPublicAsset) {
     const url = request.nextUrl.clone();
     url.pathname = "/login";
     url.searchParams.set("next", pathname);
