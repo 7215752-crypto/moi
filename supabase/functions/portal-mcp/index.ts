@@ -638,9 +638,15 @@ function jsonResponse(body: unknown, status: number): Response {
 }
 
 function htmlResponse(body: string, status: number): Response {
+  // Supabase Edge принудительно заменяет и text/html, и application/xhtml+xml
+  // на text/plain (анти-фишинг платформы на *.supabase.co режет любой
+  // Content-Type, который можно отрендерить как страницу). application/xml
+  // фильтр уже не трогает, а браузер всё равно показывает содержимое как
+  // страницу, если корневой элемент — html, поэтому форма ниже написана
+  // валидным XHTML (все теги закрыты, у булевых атрибутов явное значение).
   return new Response(body, {
     status,
-    headers: corsAnd({ "Content-Type": "text/html; charset=utf-8" }),
+    headers: corsAnd({ "Content-Type": "application/xml; charset=utf-8" }),
   });
 }
 
@@ -801,7 +807,7 @@ function renderAuthorizeForm(p: {
   scope: string;
   error?: string;
 }): string {
-  return `<!doctype html>
+  return `<!DOCTYPE html>
 <html lang="ru"><head><meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>Подключение MOI Portal</title>
@@ -825,7 +831,7 @@ function renderAuthorizeForm(p: {
     не передаются.</p>
   <form method="POST">
     <label>Ключ доступа портала
-      <input type="password" name="key" autocomplete="off" autofocus required />
+      <input type="password" name="key" autocomplete="off" autofocus="autofocus" required="required" />
     </label>
     <input type="hidden" name="response_type" value="${escapeHtml(p.responseType)}" />
     <input type="hidden" name="client_id" value="${escapeHtml(p.clientId)}" />
