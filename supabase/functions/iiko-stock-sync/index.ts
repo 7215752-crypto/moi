@@ -2,8 +2,10 @@
 // ТЗ-FIN-ANALYTICS).
 //
 // Логинится в iikoServer (sha1-пароль, lib/iiko/server-client.ts — тот же
-// сервер и способ авторизации), обновляет справочник складов (iiko_stores)
-// из /corporation/stores, забирает остатки на конец вчерашнего дня из
+// сервер и способ авторизации), обновляет справочник номенклатуры
+// (iiko_products — все типы: GOODS/DISH/PREPARED/MODIFIER/SERVICE…, не
+// только блюда — см. syncProducts), справочник складов (iiko_stores) из
+// /corporation/stores, забирает остатки на конец вчерашнего дня из
 // /v2/reports/balance/stores, заменяет снимок за дату одной транзакцией
 // (RPC replace_stock_snapshot: delete+insert) и последней строкой — в
 // успехе и в ошибке — пишет журнал загрузок (data_loads). Сессия iiko
@@ -29,6 +31,7 @@ const supabase = createClient(
 const IIKO_BASE = "https://redman-co.iiko.it/resto/api";
 const MSK_OFFSET_MS = 3 * 60 * 60 * 1000; // рестораны живут по Москве (без DST)
 const SOURCE = "iiko_stock_snapshot";
+const PRODUCTS_SOURCE = "iiko_products_sync";
 
 // ------------------------------------------------------------------ Секреты
 
@@ -156,6 +159,57 @@ async function fetchText(token: string, path: string, label: string): Promise<st
 
 // ------------------------------------------------------------------- Шаги
 
+// Полная номенклатура (все типы — GOODS/DISH/PREPARED/MODIFIER/SERVICE…),
+// не только блюда: на складах лежат ингредиенты, а не только меню. Тот же
+// эндпоинт и тот же разбор JSON, что и в app/api/dish-sales/route.ts
+// (refreshProducts) — только обновление, никогда не удаляет строки
+// (iiko_products используется и страницей /analytics).
+async function syncProducts(token: string): Promise<number> {
+  const [productsRaw, unitsRaw] = await Promise.all([
+    fetchText(
+      token,
+      "/v2/entities/products/list?includeDeleted=false",
+      "v2/entities/products/list",
+    ),
+    fetchText(token, "/v2/entities/list?rootType=MeasureUnit", "v2/entities/list (MeasureUnit)"),
+  ]);
+
+  const unitNameById = new Map<string, string>();
+  for (const unit of JSON.parse(unitsRaw) as Array<{ id?: string; name?: string }>) {
+    if (unit.id && unit.name) unitNameById.set(unit.id, unit.name);
+  }
+
+  const products = (
+    JSON.parse(productsRaw) as Array<{
+      id?: string;
+      name?: string;
+      mainUnit?: string;
+      type?: string;
+      deleted?: boolean;
+    }>
+  )
+    .filter((p) => p.id && p.name && !p.deleted)
+    .map((p) => ({
+      id: p.id as string,
+      name: p.name as string,
+      main_unit: p.mainUnit ? (unitNameById.get(p.mainUnit) ?? null) : null,
+      product_type: p.type ?? null,
+      updated_at: new Date().toISOString(),
+    }));
+
+  if (products.length === 0) {
+    throw new Error("v2/entities/products/list вернул 0 записей (пустой или неожиданный JSON)");
+  }
+
+  for (let i = 0; i < products.length; i += 500) {
+    const chunk = products.slice(i, i + 500);
+    const { error } = await supabase.from("iiko_products").upsert(chunk, { onConflict: "id" });
+    if (error) throw new Error(`Запись iiko_products: ${error.message}`);
+  }
+
+  return products.length;
+}
+
 async function syncStores(token: string): Promise<number> {
   const xml = await fetchText(
     token,
@@ -229,9 +283,33 @@ Deno.serve(async (req) => {
   const loadId = crypto.randomUUID();
   let storesCount = 0;
   let rowsCount = 0;
+  let productsCount = 0;
 
   try {
     await withIikoSession(async (token) => {
+      // Номенклатура — шаг перед снимком и отдельный источник в журнале
+      // загрузок. Ошибка здесь не должна ронять снимок остатков (как и в
+      // app/api/dish-sales/route.ts: "ошибка не должна ронять импорт").
+      try {
+        productsCount = await syncProducts(token);
+        await supabase.from("data_loads").insert({
+          source: PRODUCTS_SOURCE,
+          data_date: isoDate(mskNow()),
+          rows_count: productsCount,
+          status: "ok",
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("iiko_products_sync error:", message);
+        await supabase.from("data_loads").insert({
+          source: PRODUCTS_SOURCE,
+          data_date: isoDate(mskNow()),
+          rows_count: null,
+          status: "error",
+          error: message,
+        });
+      }
+
       storesCount = await syncStores(token);
 
       // Таймстамп конца вчерашнего дня: автоматический акт реализации в iiko
@@ -276,7 +354,7 @@ Deno.serve(async (req) => {
       data_date: snapshotDate,
       rows_count: rowsCount,
       status: "ok",
-      details: { stores_count: storesCount },
+      details: { stores_count: storesCount, products_count: productsCount },
     });
 
     return new Response(
@@ -285,6 +363,7 @@ Deno.serve(async (req) => {
         snapshot_date: snapshotDate,
         stores_count: storesCount,
         rows_count: rowsCount,
+        products_count: productsCount,
       }),
       { headers: { "Content-Type": "application/json" } },
     );
@@ -298,7 +377,7 @@ Deno.serve(async (req) => {
       rows_count: null,
       status: "error",
       error: message,
-      details: { stores_count: storesCount },
+      details: { stores_count: storesCount, products_count: productsCount },
     });
     return new Response(JSON.stringify({ ok: false, error: message }), {
       status: 500,
