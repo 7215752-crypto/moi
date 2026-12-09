@@ -56,6 +56,18 @@ export function SiteHeader({
       active:
         pathname.startsWith("/analytics"),
     },
+    // Склад — пока только owner/accountant (RLS и сама страница ограничивают
+    // manager тоже), поэтому и пункт меню показываем только им, чтобы не
+    // вести на страницу, с которой всё равно отредиректит на /dashboard.
+    ...(["owner", "accountant"].includes(profile.role)
+      ? [
+          {
+            href: "/stock",
+            label: "Склад",
+            active: pathname.startsWith("/stock"),
+          },
+        ]
+      : []),
   ];
 
   return (

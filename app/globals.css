@@ -2721,3 +2721,82 @@ h3 {
   flex-wrap: wrap;
 }
 
+/* ---- Склад (остатки по складам iiko) ---- */
+
+.stock-groups {
+  display: grid;
+  gap: 14px;
+}
+
+.stock-group {
+  border: 1px solid var(--line-strong);
+  border-radius: 10px;
+  overflow: hidden;
+}
+
+.stock-group summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 14px 18px;
+  background: var(--surface-dim);
+  cursor: pointer;
+  font-size: 14px;
+  font-weight: 700;
+  list-style: none;
+  user-select: none;
+}
+
+.stock-group summary::-webkit-details-marker {
+  display: none;
+}
+
+.stock-group summary:hover {
+  background: var(--surface-hover);
+}
+
+.stock-group[open] summary {
+  border-bottom: 1px solid var(--line-strong);
+}
+
+.stock-group-stats {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.stock-group-caret {
+  display: inline-block;
+  color: var(--faint);
+  font-size: 10px;
+  transition: transform 0.15s ease;
+}
+
+.stock-group[open] .stock-group-caret {
+  transform: rotate(180deg);
+}
+
+/* Таблица уже внутри рамки .stock-group — своя рамка не нужна (без неё
+   на мобильном не задвоится и переопределение скрытой 2-й колонки ниже
+   применяется к тому же узлу). */
+.stock-group .payroll-table-wrap {
+  border: 0;
+  border-radius: 0;
+}
+
+@media (max-width: 720px) {
+  /* Общее правило .payroll-table прячет 2-ю колонку на мобильном (расчёт
+     на «Категорию» в аналитике) — в складской таблице 2-я колонка это
+     «Количество», её прятать нельзя. */
+  .stock-group .payroll-table th:nth-child(2),
+  .stock-group .payroll-table td:nth-child(2) {
+    display: table-cell;
+  }
+}
+
