@@ -6,11 +6,20 @@
 // обычные JSON-ответы); сервер stateless, Mcp-Session-Id поддержан формально
 // (выдаётся на любой ответ, на вход не проверяется — серверных сессий нет).
 //
-// Авторизация: заголовок Authorization: Bearer <токен>, сверяется с
-// Vault-секретом portal_mcp_token (get_app_secret — тот же механизм, что в
-// iiko-stock-sync/telegram-fines-bot). Проверка на уровне HTTP, до разбора
-// JSON-RPC; неверный/отсутствующий токен → 401. verify_jwt у функции
-// выключен, т.к. платформенный JWT здесь не используется.
+// Авторизация (прямая, для Claude): заголовок Authorization: Bearer <токен>,
+// сверяется с Vault-секретом portal_mcp_token (get_app_secret — тот же
+// механизм, что в iiko-stock-sync/telegram-fines-bot). Проверка на уровне
+// HTTP, до разбора JSON-RPC; неверный/отсутствующий токен → 401. verify_jwt
+// у функции выключен, т.к. платформенный JWT здесь не используется.
+//
+// Авторизация (для ChatGPT): ChatGPT-коннектор умеет только OAuth/без
+// авторизации — своего Bearer-заголовка не вписать. Поверх того же
+// portal_mcp_token сделан минимальный OAuth 2.1 (authorization code + PKCE):
+// /.well-known/oauth-authorization-server, /register (DCR), /authorize
+// (HTML-форма с ключом портала), /token. Код авторизации — самодостаточный
+// подписанный блок (HMAC-SHA256 на cron_sync_secret), без хранения в базе.
+// Итоговый access_token, который получает ChatGPT, — тот же portal_mcp_token:
+// проверка на основном эндпоинте не меняется и не дублируется.
 //
 // Инструменты v1 — ТОЛЬКО чтение, без зарплат и персональных данных
 // (жёсткое требование владельца на v1): list_restaurants, stock,
@@ -586,6 +595,383 @@ async function handleRpc(req: JsonRpcRequest): Promise<JsonRpcResponse | null> {
   }
 }
 
+// ========================================================================
+// OAuth 2.1 для ChatGPT custom connector (минимальный флоу)
+//
+// ChatGPT умеет подключать коннекторы только с "OAuth" или "No auth" — свой
+// заголовок Bearer вписать нельзя. Поэтому поверх уже существующего
+// portal_mcp_token сделан стандартный authorization_code + PKCE (S256):
+// ChatGPT делает discovery → register (DCR) → редиректит владельца на
+// /authorize → владелец вводит тот же ключ портала → редирект обратно с
+// одноразовым кодом → ChatGPT меняет код на access_token на /token.
+// access_token, который в итоге получает ChatGPT, — это и есть
+// portal_mcp_token: основной MCP-эндпоинт как проверял Bearer, так и
+// проверяет, ничего не задублировано и не ослаблено.
+//
+// Код авторизации нигде не хранится — он самодостаточный подписанный блок
+// (payload + HMAC-SHA256 на cron_sync_secret, тот же секрет, что уже
+// используется в cron-задании). TTL — 10 минут. code_challenge из PKCE
+// зашит в подписанный payload, поэтому /token может проверить PKCE без
+// какого-либо стейта на сервере.
+// ========================================================================
+
+// Базовый URL функции — захардкожен: путь внутри Supabase (/functions/v1/…)
+// жёстко привязан к этому проекту, вычислять его из входящего запроса смысла
+// нет (а на случай, если платформа режет префикс по-разному на разных путях,
+// маршрутизация ниже матчится по суффиксу пути, а не по полному URL).
+const FUNCTION_BASE = "https://qxskwitgffjtudnaxczv.supabase.co/functions/v1/portal-mcp";
+const ISSUER = FUNCTION_BASE;
+const AUTH_CODE_TTL_SECONDS = 600;
+// Клиенты ChatGPT не валидируются по client_id (регистрацию мы не храним),
+// но значение должно быть стабильным и похожим на uuid.
+const STATIC_CLIENT_ID = "f4e9b6a2-7c3d-4a1e-9b5f-2d8c6a1e3f90";
+
+function corsAnd(extra: Record<string, string>): Record<string, string> {
+  return { ...CORS_HEADERS, ...extra };
+}
+
+function jsonResponse(body: unknown, status: number): Response {
+  return new Response(JSON.stringify(body, null, 2), {
+    status,
+    headers: corsAnd({ "Content-Type": "application/json; charset=utf-8" }),
+  });
+}
+
+function htmlResponse(body: string, status: number): Response {
+  return new Response(body, {
+    status,
+    headers: corsAnd({ "Content-Type": "text/html; charset=utf-8" }),
+  });
+}
+
+function textResponse(body: string, status: number): Response {
+  return new Response(body, {
+    status,
+    headers: corsAnd({ "Content-Type": "text/plain; charset=utf-8" }),
+  });
+}
+
+function methodNotAllowed(): Response {
+  return new Response(null, { status: 405, headers: CORS_HEADERS });
+}
+
+// ---------------------------------------------------------- base64url / crypto
+
+function base64urlEncode(bytes: Uint8Array): string {
+  let bin = "";
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+
+function base64urlDecode(s: string): Uint8Array {
+  const padded = s.replace(/-/g, "+").replace(/_/g, "/") + "=".repeat((4 - (s.length % 4)) % 4);
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+async function hmacSha256(key: string, message: string): Promise<Uint8Array> {
+  const cryptoKey = await crypto.subtle.importKey(
+    "raw",
+    new TextEncoder().encode(key),
+    { name: "HMAC", hash: "SHA-256" },
+    false,
+    ["sign"],
+  );
+  const sig = await crypto.subtle.sign("HMAC", cryptoKey, new TextEncoder().encode(message));
+  return new Uint8Array(sig);
+}
+
+async function sha256(message: string): Promise<Uint8Array> {
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(message));
+  return new Uint8Array(digest);
+}
+
+// ---------------------------------------------------- Код авторизации (без БД)
+
+type AuthCodePayload = { ts: number; redirect_uri: string; code_challenge: string };
+
+async function issueAuthCode(
+  redirectUri: string,
+  codeChallenge: string,
+  cronSecret: string,
+): Promise<string> {
+  const payload: AuthCodePayload = {
+    ts: Math.floor(Date.now() / 1000),
+    redirect_uri: redirectUri,
+    code_challenge: codeChallenge,
+  };
+  const payloadB64 = base64urlEncode(new TextEncoder().encode(JSON.stringify(payload)));
+  const sig = await hmacSha256(cronSecret, payloadB64);
+  return `${payloadB64}.${base64urlEncode(sig)}`;
+}
+
+async function verifyAuthCode(code: string, cronSecret: string): Promise<AuthCodePayload> {
+  const parts = code.split(".");
+  if (parts.length !== 2) throw new Error("malformed code");
+  const [payloadB64, sigB64] = parts;
+  const expectedSig = base64urlEncode(await hmacSha256(cronSecret, payloadB64));
+  if (expectedSig !== sigB64) throw new Error("bad signature");
+  const payload = JSON.parse(
+    new TextDecoder().decode(base64urlDecode(payloadB64)),
+  ) as AuthCodePayload;
+  const age = Math.floor(Date.now() / 1000) - payload.ts;
+  if (age < 0 || age > AUTH_CODE_TTL_SECONDS) throw new Error("code expired");
+  return payload;
+}
+
+// ---------------------------------------------------------------- redirect_uri
+
+// ChatGPT-коннекторы редиректят на свой домен — белый список вместо открытого
+// редиректа на произвольный URL.
+function isAllowedRedirect(redirectUri: string): boolean {
+  try {
+    const u = new URL(redirectUri);
+    if (u.protocol !== "https:") return false;
+    const h = u.hostname;
+    return h === "chatgpt.com" || h.endsWith(".chatgpt.com") || h === "openai.com" || h.endsWith(".openai.com");
+  } catch {
+    return false;
+  }
+}
+
+// -------------------------------------------------------------------- discovery
+
+function handleAuthServerMetadata(): Response {
+  return jsonResponse(
+    {
+      issuer: ISSUER,
+      authorization_endpoint: `${FUNCTION_BASE}/authorize`,
+      token_endpoint: `${FUNCTION_BASE}/token`,
+      registration_endpoint: `${FUNCTION_BASE}/register`,
+      response_types_supported: ["code"],
+      grant_types_supported: ["authorization_code"],
+      code_challenge_methods_supported: ["S256"],
+      token_endpoint_auth_methods_supported: ["none"],
+    },
+    200,
+  );
+}
+
+function handleProtectedResourceMetadata(): Response {
+  return jsonResponse({ resource: FUNCTION_BASE, authorization_servers: [ISSUER] }, 200);
+}
+
+// ------------------------------------------------------- Dynamic Client Registration
+
+async function handleRegister(req: Request): Promise<Response> {
+  let body: Record<string, unknown> = {};
+  try {
+    body = (await req.json()) as Record<string, unknown>;
+  } catch {
+    // пустое/невалидное тело — регистрируем всё равно с дефолтами
+  }
+  const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris : [];
+  return jsonResponse(
+    {
+      client_id: STATIC_CLIENT_ID,
+      client_name: typeof body.client_name === "string" ? body.client_name : "MOI Portal",
+      redirect_uris: redirectUris,
+      token_endpoint_auth_method: "none",
+      grant_types: ["authorization_code"],
+      response_types: ["code"],
+    },
+    201,
+  );
+}
+
+// ------------------------------------------------------------------- authorize
+
+function escapeHtml(s: string): string {
+  return s
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
+
+function renderAuthorizeForm(p: {
+  responseType: string;
+  clientId: string;
+  redirectUri: string;
+  state: string;
+  codeChallenge: string;
+  codeChallengeMethod: string;
+  scope: string;
+  error?: string;
+}): string {
+  return `<!doctype html>
+<html lang="ru"><head><meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>Подключение MOI Portal</title>
+<style>
+  body { font-family: system-ui, -apple-system, Segoe UI, Roboto, sans-serif; max-width: 420px;
+    margin: 64px auto; padding: 0 20px; color: #1a1a1a; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  p.lead { color: #555; font-size: 14px; line-height: 1.4; }
+  label { display: block; font-size: 14px; margin: 18px 0 6px; }
+  input[type=password] { width: 100%; padding: 10px 12px; font-size: 15px; box-sizing: border-box;
+    border: 1px solid #ccc; border-radius: 6px; }
+  button { width: 100%; padding: 11px; font-size: 15px; background: #1a7f37; color: #fff;
+    border: none; border-radius: 6px; cursor: pointer; margin-top: 18px; }
+  button:hover { background: #156a2e; }
+  .error { color: #b42318; font-size: 14px; margin-top: 10px; }
+</style></head>
+<body>
+  <h1>Подключение MOI Portal</h1>
+  <p class="lead">Приложение запрашивает доступ к данным портала только для чтения
+    (остатки по складам, продажи блюд, рестораны). Зарплаты и личные данные сотрудников
+    не передаются.</p>
+  <form method="POST">
+    <label>Ключ доступа портала
+      <input type="password" name="key" autocomplete="off" autofocus required />
+    </label>
+    <input type="hidden" name="response_type" value="${escapeHtml(p.responseType)}" />
+    <input type="hidden" name="client_id" value="${escapeHtml(p.clientId)}" />
+    <input type="hidden" name="redirect_uri" value="${escapeHtml(p.redirectUri)}" />
+    <input type="hidden" name="state" value="${escapeHtml(p.state)}" />
+    <input type="hidden" name="code_challenge" value="${escapeHtml(p.codeChallenge)}" />
+    <input type="hidden" name="code_challenge_method" value="${escapeHtml(p.codeChallengeMethod)}" />
+    <input type="hidden" name="scope" value="${escapeHtml(p.scope)}" />
+    <button type="submit">Разрешить</button>
+  </form>
+  ${p.error ? `<p class="error">${escapeHtml(p.error)}</p>` : ""}
+</body></html>`;
+}
+
+async function handleAuthorize(req: Request, url: URL): Promise<Response> {
+  if (req.method === "GET") {
+    const q = url.searchParams;
+    const redirectUri = q.get("redirect_uri") ?? "";
+    const codeChallenge = q.get("code_challenge") ?? "";
+    const codeChallengeMethod = q.get("code_challenge_method") ?? "";
+    if (!isAllowedRedirect(redirectUri)) {
+      return textResponse("Недопустимый redirect_uri.", 400);
+    }
+    if (!codeChallenge || codeChallengeMethod !== "S256") {
+      return textResponse("Нужен PKCE: code_challenge_method=S256.", 400);
+    }
+    const html = renderAuthorizeForm({
+      responseType: q.get("response_type") ?? "code",
+      clientId: q.get("client_id") ?? "",
+      redirectUri,
+      state: q.get("state") ?? "",
+      codeChallenge,
+      codeChallengeMethod,
+      scope: q.get("scope") ?? "",
+    });
+    return htmlResponse(html, 200);
+  }
+
+  if (req.method === "POST") {
+    const form = new URLSearchParams(await req.text());
+    const redirectUri = form.get("redirect_uri") ?? "";
+    const state = form.get("state") ?? "";
+    const codeChallenge = form.get("code_challenge") ?? "";
+    const codeChallengeMethod = form.get("code_challenge_method") ?? "";
+    const responseType = form.get("response_type") ?? "code";
+    const clientId = form.get("client_id") ?? "";
+    const scope = form.get("scope") ?? "";
+    const presentedKey = form.get("key") ?? ""; // ВАЖНО: нигде не логировать это значение
+
+    if (!isAllowedRedirect(redirectUri)) {
+      return textResponse("Недопустимый redirect_uri.", 400);
+    }
+    if (!codeChallenge || codeChallengeMethod !== "S256") {
+      return textResponse("Нужен PKCE: code_challenge_method=S256.", 400);
+    }
+
+    let expectedToken: string;
+    try {
+      expectedToken = await getSecret("portal_mcp_token", "PORTAL_MCP_TOKEN");
+    } catch {
+      return textResponse("Сервер временно недоступен, попробуйте позже.", 500);
+    }
+
+    if (!presentedKey || presentedKey !== expectedToken) {
+      const html = renderAuthorizeForm({
+        responseType,
+        clientId,
+        redirectUri,
+        state,
+        codeChallenge,
+        codeChallengeMethod,
+        scope,
+        error: "Неверный ключ доступа. Попробуйте снова.",
+      });
+      return htmlResponse(html, 200);
+    }
+
+    let cronSecret: string;
+    try {
+      cronSecret = await getSecret("cron_sync_secret", "CRON_SYNC_SECRET");
+    } catch {
+      return textResponse("Сервер временно недоступен, попробуйте позже.", 500);
+    }
+
+    const code = await issueAuthCode(redirectUri, codeChallenge, cronSecret);
+    const redirectUrl = new URL(redirectUri);
+    redirectUrl.searchParams.set("code", code);
+    if (state) redirectUrl.searchParams.set("state", state);
+    return new Response(null, {
+      status: 302,
+      headers: corsAnd({ Location: redirectUrl.toString() }),
+    });
+  }
+
+  return methodNotAllowed();
+}
+
+// ----------------------------------------------------------------------- token
+
+async function handleToken(req: Request): Promise<Response> {
+  const form = new URLSearchParams(await req.text());
+  const grantType = form.get("grant_type");
+  const code = form.get("code") ?? "";
+  const redirectUri = form.get("redirect_uri") ?? "";
+  const codeVerifier = form.get("code_verifier") ?? "";
+
+  if (grantType !== "authorization_code") {
+    return jsonResponse({ error: "unsupported_grant_type" }, 400);
+  }
+  if (!code || !codeVerifier) {
+    return jsonResponse({ error: "invalid_request" }, 400);
+  }
+
+  let cronSecret: string;
+  try {
+    cronSecret = await getSecret("cron_sync_secret", "CRON_SYNC_SECRET");
+  } catch {
+    return jsonResponse({ error: "server_error" }, 500);
+  }
+
+  let payload: AuthCodePayload;
+  try {
+    payload = await verifyAuthCode(code, cronSecret);
+  } catch {
+    return jsonResponse({ error: "invalid_grant", error_description: "код недействителен или истёк" }, 400);
+  }
+
+  if (redirectUri && redirectUri !== payload.redirect_uri) {
+    return jsonResponse({ error: "invalid_grant", error_description: "redirect_uri не совпадает" }, 400);
+  }
+
+  const challengeFromVerifier = base64urlEncode(await sha256(codeVerifier));
+  if (challengeFromVerifier !== payload.code_challenge) {
+    return jsonResponse({ error: "invalid_grant", error_description: "неверный code_verifier" }, 400);
+  }
+
+  let accessToken: string;
+  try {
+    accessToken = await getSecret("portal_mcp_token", "PORTAL_MCP_TOKEN");
+  } catch {
+    return jsonResponse({ error: "server_error" }, 500);
+  }
+
+  return jsonResponse({ access_token: accessToken, token_type: "Bearer" }, 200);
+}
+
 // ------------------------------------------------------------------- Вход
 
 const CORS_HEADERS: Record<string, string> = {
@@ -596,9 +982,34 @@ const CORS_HEADERS: Record<string, string> = {
 };
 
 Deno.serve(async (req) => {
+  const url = new URL(req.url);
+  const path = url.pathname;
+
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 204, headers: CORS_HEADERS });
   }
+
+  // -------- OAuth 2.1 для ChatGPT: эти пути не требуют Bearer-токена --------
+  // Матчим по суффиксу пути, а не по полному URL: неизвестно, режет ли
+  // платформа префикс /functions/v1/portal-mcp перед тем, как путь дойдёт
+  // до обработчика, поэтому код должен работать в обоих случаях.
+  if (path.endsWith("/.well-known/oauth-authorization-server")) {
+    return req.method === "GET" ? handleAuthServerMetadata() : methodNotAllowed();
+  }
+  if (path.endsWith("/.well-known/oauth-protected-resource")) {
+    return req.method === "GET" ? handleProtectedResourceMetadata() : methodNotAllowed();
+  }
+  if (path.endsWith("/register")) {
+    return req.method === "POST" ? await handleRegister(req) : methodNotAllowed();
+  }
+  if (path.endsWith("/authorize")) {
+    return await handleAuthorize(req, url);
+  }
+  if (path.endsWith("/token")) {
+    return req.method === "POST" ? await handleToken(req) : methodNotAllowed();
+  }
+
+  // -------- далее — основной MCP-эндпоинт, как раньше (Bearer) --------
 
   // Авторизация — на уровне HTTP, до разбора JSON-RPC.
   let expectedToken: string;
@@ -615,7 +1026,11 @@ Deno.serve(async (req) => {
       headers: {
         ...CORS_HEADERS,
         "Content-Type": "application/json; charset=utf-8",
-        "WWW-Authenticate": 'Bearer realm="portal-mcp"',
+        // resource_metadata — для discovery OAuth-клиентами (ChatGPT): видят
+        // 401 на основном эндпоинте и идут читать protected-resource metadata,
+        // а оттуда — на наш authorization server (тот же issuer).
+        "WWW-Authenticate":
+          `Bearer realm="portal-mcp", resource_metadata="${FUNCTION_BASE}/.well-known/oauth-protected-resource"`,
       },
     });
   }
