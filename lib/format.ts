@@ -24,6 +24,27 @@ export function formatShortDate(value: string) {
   }).format(new Date(`${value}T00:00:00`));
 }
 
+// Моменты времени (timestamptz) показываем по Москве: серверы Vercel живут в UTC.
+export function formatDateMsk(value: string) {
+  return new Intl.DateTimeFormat("ru-RU", {
+    day: "2-digit",
+    month: "long",
+    year: "numeric",
+    timeZone: "Europe/Moscow",
+  }).format(new Date(value));
+}
+
+export function formatDateTimeMsk(value: string) {
+  return new Intl.DateTimeFormat("ru-RU", {
+    day: "2-digit",
+    month: "2-digit",
+    year: "numeric",
+    hour: "2-digit",
+    minute: "2-digit",
+    timeZone: "Europe/Moscow",
+  }).format(new Date(value));
+}
+
 // Целые рубли для сводных таблиц: «52 957 ₽» (точные суммы — в расшифровке).
 export function formatMoneyWhole(value: number | string | null | undefined) {
   const numeric = Number(value ?? 0);
