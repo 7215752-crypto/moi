@@ -2995,3 +2995,163 @@ h3 {
   margin-top: 16px;
 }
 
+/* ---- Сигналы дня на главной ---- */
+
+.signals {
+  margin-bottom: 24px;
+}
+
+.signals > .notice {
+  margin-top: 0;
+}
+
+.signal-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.signal-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  padding: 16px 18px;
+  background: var(--surface-strong);
+  border: 1px solid var(--line);
+  border-top: 3px solid var(--muted);
+  border-radius: var(--radius);
+  box-shadow: var(--shadow);
+}
+
+.signal-card.is-ok {
+  border-top-color: var(--green);
+}
+
+.signal-card.is-alert {
+  border-top-color: var(--danger);
+}
+
+.signal-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 2px 10px;
+}
+
+.signal-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.signal-date {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.signal-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+  margin: 10px 0 2px;
+  font-size: 24px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  font-variant-numeric: tabular-nums;
+}
+
+.signal-card.is-ok .signal-value {
+  color: var(--green);
+}
+
+.signal-card.is-alert .signal-value {
+  color: var(--danger);
+}
+
+.signal-value .signal-delta,
+.signal-value small {
+  font-size: 13px;
+  letter-spacing: 0;
+}
+
+.signal-value small {
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.signal-note {
+  margin: 0;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.signal-note.signal-intro {
+  margin-top: 8px;
+}
+
+.signal-rows {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+}
+
+.signal-rows li {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+}
+
+.signal-rows li > * {
+  white-space: nowrap;
+}
+
+.signal-rows li > .signal-name {
+  flex: 1;
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+
+.signal-sub {
+  display: block;
+  margin-top: 1px;
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.signal-rows .signal-delta {
+  min-width: 52px;
+  text-align: right;
+}
+
+.signal-link {
+  align-self: flex-start;
+  margin-top: auto;
+  padding-top: 14px;
+  color: var(--brand);
+  font-size: 12px;
+  font-weight: 800;
+}
+
+.signal-link:hover {
+  text-decoration: underline;
+}
+
+@media (max-width: 1100px) {
+  .signal-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 720px) {
+  .signal-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+

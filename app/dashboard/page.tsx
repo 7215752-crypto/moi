@@ -1,4 +1,9 @@
 import Link from "next/link";
+import { Suspense } from "react";
+import {
+  DashboardSignals,
+  DashboardSignalsFallback,
+} from "@/components/dashboard-signals";
 import { SiteHeader } from "@/components/site-header";
 import { StatusBadge } from "@/components/status-badge";
 import { requireUser } from "@/lib/auth";
@@ -35,6 +40,14 @@ type MiscItem = {
 export default async function DashboardPage() {
   const { supabase, profile } =
     await requireUser();
+
+  // «Сигналы дня»: один запрос на весь блок. then() запускает его сразу,
+  // параллельно остальным; карточки дорисуются, когда база посчитает.
+  const isAdmin = ["owner", "accountant"].includes(profile.role);
+  const summaryRequest =
+    isAdmin || profile.role === "manager"
+      ? supabase.rpc("dashboard_summary").then((result) => result)
+      : null;
 
   const [
     periodsResult,
@@ -178,11 +191,31 @@ export default async function DashboardPage() {
                   day: "2-digit",
                   month: "long",
                   year: "numeric",
+                  timeZone: "Europe/Moscow",
                 },
               ).format(today)}
             </strong>
           </div>
         </section>
+
+        {summaryRequest && (
+          <section className="signals">
+            <div className="compact-section-heading">
+              <h2>Сигналы дня</h2>
+            </div>
+
+            <Suspense
+              fallback={
+                <DashboardSignalsFallback cards={isAdmin ? 6 : 1} />
+              }
+            >
+              <DashboardSignals
+                request={summaryRequest}
+                isAdmin={isAdmin}
+              />
+            </Suspense>
+          </section>
+        )}
 
         <section className="portal-section-grid">
           <article
