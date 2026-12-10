@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 import { ThemeToggle } from "@/components/theme-toggle";
+import { LogoDt20 } from "@/components/logo-dt20";
 
 type HeaderProfile = {
   role: string;
@@ -56,6 +57,11 @@ export function SiteHeader({
       active:
         pathname.startsWith("/analytics"),
     },
+    {
+      href: "/docs",
+      label: "Документы",
+      active: pathname.startsWith("/docs"),
+    },
     // Склад и акции — пока только owner/accountant (RLS и сами страницы
     // ограничивают manager тоже), поэтому и пункты меню показываем только им,
     // чтобы не вести на страницу, с которой всё равно отредиректит на /dashboard.
@@ -83,8 +89,8 @@ export function SiteHeader({
           className="brand-link"
           aria-label="MOI Group — главная"
         >
-          <span className="mini-brand-mark">
-            M
+          <span className="mini-brand-mark mini-brand-mark--logo">
+            <LogoDt20 height={40} />
           </span>
 
           <span>

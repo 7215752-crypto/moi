@@ -1,0 +1,17 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <!-- Иконка вкладки: голова кота-шефа в высокой токе (палитра «Солнечный») -->
+  <path d="M20 34 L16 20 L28 27 Z" fill="#e8923f"/>
+  <path d="M44 34 L48 20 L36 27 Z" fill="#e8923f"/>
+  <circle cx="32" cy="42" r="17" fill="#e8923f"/>
+  <path d="M20.5 26 Q15 4 24.5 2.6 Q26.5 -0.4 29.6 1.2 Q32 -1.4 34.4 1.2 Q37.5 -0.4 39.5 2.6 Q49 4 43.5 26.2 Q32 21.5 20.5 26 Z" fill="#ffffff"/>
+  <rect x="19.6" y="23.6" width="24.8" height="6" rx="3" fill="#ffffff" stroke="#c6cbd1" stroke-width="1.2"/>
+  <path d="M27 22 Q26 10 28.4 4.8" stroke="#c6cbd1" stroke-width="1.4" fill="none" opacity=".85"/>
+  <path d="M37 22 Q38 10 35.6 4.8" stroke="#c6cbd1" stroke-width="1.4" fill="none" opacity=".85"/>
+  <circle cx="26.5" cy="40" r="2.9" fill="#2b2420"/>
+  <circle cx="37.5" cy="40" r="2.9" fill="#2b2420"/>
+  <circle cx="27.5" cy="39" r="1" fill="#ffffff"/>
+  <circle cx="38.5" cy="39" r="1" fill="#ffffff"/>
+  <path d="M29.6 46.5 L34.4 46.5 L32 49.8 Z" fill="#2b2420"/>
+  <path d="M32 49.8 Q32 53.4 27.6 53.4 M32 49.8 Q32 53.4 36.4 53.4" stroke="#2b2420" stroke-width="2" fill="none" stroke-linecap="round"/>
+  <path d="M17 42 L8 40.5 M17 46.5 L9 48.5 M47 42 L56 40.5 M47 46.5 L55 48.5" stroke="#b06a24" stroke-width="2" stroke-linecap="round"/>
+</svg>
