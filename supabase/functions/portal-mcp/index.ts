@@ -41,7 +41,7 @@ const supabase = createClient(
 );
 
 const SERVER_NAME = "portal-mcp";
-const SERVER_VERSION = "1.1.0";
+const SERVER_VERSION = "1.2.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
@@ -462,7 +462,83 @@ type WaiterRow = {
   business_unit_id: string;
   revenue: number;
   orders_count: number;
+  guests: number | null;
 };
+
+// Как lib/iiko/attendance.ts (normalizeName + nameMatchKey): нижний регистр,
+// ё→е, схлопнуть пробелы, слова по алфавиту — «Имя Фамилия» = «Фамилия Имя».
+function nameMatchKey(value: string | null | undefined): string {
+  return String(value ?? "")
+    .toLocaleLowerCase("ru-RU")
+    .replace(/ё/g, "е")
+    .replace(/\s+/g, " ")
+    .trim()
+    .split(" ")
+    .sort()
+    .join(" ");
+}
+
+// Часы по явкам iiko (attendance_records) за период: ключ имени → часы.
+// Сотрудники ищутся по employees.full_name и employee_aliases.source_name.
+async function hoursByNameKey(
+  from: string,
+  to: string,
+  unitId: string | null,
+): Promise<Map<string, number>> {
+  const keyByEmployee = new Map<string, Set<string>>();
+  const addKey = (id: string, name: string | null) => {
+    const k = nameMatchKey(name);
+    if (!k) return;
+    const set = keyByEmployee.get(id) ?? new Set<string>();
+    set.add(k);
+    keyByEmployee.set(id, set);
+  };
+
+  const { data: emps, error: empErr } = await supabase
+    .from("employees")
+    .select("id, full_name")
+    .limit(5000);
+  if (empErr) throw new Error(`employees: ${empErr.message}`);
+  for (const e of emps ?? []) addKey(e.id, e.full_name);
+
+  const { data: aliases, error: aliasErr } = await supabase
+    .from("employee_aliases")
+    .select("employee_id, source_name")
+    .limit(5000);
+  if (aliasErr) throw new Error(`employee_aliases: ${aliasErr.message}`);
+  for (const a of aliases ?? []) addKey(a.employee_id, a.source_name);
+
+  const hoursByEmployee = new Map<string, number>();
+  const pageSize = 1000;
+  for (let offset = 0; ; offset += pageSize) {
+    let q = supabase
+      .from("attendance_records")
+      .select("employee_id, hours")
+      .gte("work_date", from)
+      .lte("work_date", to)
+      .order("work_date")
+      .order("id")
+      .range(offset, offset + pageSize - 1);
+    if (unitId) q = q.eq("business_unit_id", unitId);
+    const { data, error } = await q;
+    if (error) throw new Error(`attendance_records: ${error.message}`);
+    for (const r of data ?? []) {
+      hoursByEmployee.set(
+        r.employee_id,
+        (hoursByEmployee.get(r.employee_id) ?? 0) + (Number(r.hours) || 0),
+      );
+    }
+    if (!data || data.length < pageSize) break;
+  }
+
+  const result = new Map<string, number>();
+  for (const [employeeId, hours] of hoursByEmployee) {
+    for (const k of keyByEmployee.get(employeeId) ?? []) {
+      result.set(k, Math.max(result.get(k) ?? 0, hours));
+    }
+  }
+  return result;
+}
 
 // Рейтинг официантов: выручка/чеки/средний чек по waiter_sales_daily за период.
 // Только продажи — без зарплат и ставок. Если официант работал в нескольких
@@ -493,7 +569,7 @@ async function toolWaiters(
   for (let offset = 0; ; offset += pageSize) {
     let q = supabase
       .from("waiter_sales_daily")
-      .select("waiter_name, business_unit_id, revenue, orders_count")
+      .select("waiter_name, business_unit_id, revenue, orders_count, guests")
       .gte("sale_date", from)
       .lte("sale_date", to)
       .order("sale_date")
@@ -517,21 +593,39 @@ async function toolWaiters(
     };
   }
 
-  const byWaiter = new Map<string, { revenue: number; orders: number }>();
+  const byWaiter = new Map<string, { revenue: number; orders: number; guests: number }>();
   for (const r of rows) {
-    const acc = byWaiter.get(r.waiter_name) ?? { revenue: 0, orders: 0 };
+    const acc = byWaiter.get(r.waiter_name) ?? { revenue: 0, orders: 0, guests: 0 };
     acc.revenue += Number(r.revenue) || 0;
     acc.orders += Number(r.orders_count) || 0;
+    acc.guests += Number(r.guests) || 0;
     byWaiter.set(r.waiter_name, acc);
   }
 
+  // Часы — по явкам; сбой/отсутствие данных не должен ломать рейтинг.
+  let hoursByKey = new Map<string, number>();
+  try {
+    hoursByKey = await hoursByNameKey(from, to, unitId);
+  } catch (e) {
+    console.error("waiters: часы недоступны:", e);
+  }
+
   const all = Array.from(byWaiter.entries())
-    .map(([name, v]) => ({
-      waiter: name,
-      revenue_rub: round2(v.revenue),
-      orders_count: v.orders,
-      avg_check_rub: v.orders > 0 ? round2(v.revenue / v.orders) : 0,
-    }))
+    .map(([name, v]) => {
+      const h = hoursByKey.get(nameMatchKey(name));
+      const hours = h !== undefined && h > 0 ? round2(h) : null;
+      return {
+        waiter: name,
+        revenue_rub: round2(v.revenue),
+        orders_count: v.orders,
+        avg_check_rub: v.orders > 0 ? round2(v.revenue / v.orders) : 0,
+        guests: v.guests,
+        guests_per_order: v.orders > 0 ? Math.round((v.guests / v.orders) * 10) / 10 : null,
+        revenue_per_guest_rub: v.guests > 0 ? round2(v.revenue / v.guests) : null,
+        hours,
+        revenue_per_hour_rub: hours !== null ? round2(v.revenue / hours) : null,
+      };
+    })
     .sort((a, b) => b.revenue_rub - a.revenue_rub);
 
   return {
@@ -541,6 +635,8 @@ async function toolWaiters(
     waiters_total: all.length,
     total_revenue_rub: round2(all.reduce((s, w) => s + w.revenue_rub, 0)),
     total_orders_count: all.reduce((s, w) => s + w.orders_count, 0),
+    total_guests: all.reduce((s, w) => s + w.guests, 0),
+    waiters_with_hours: all.filter((w) => w.hours !== null).length,
     top_waiters: all.slice(0, 15),
   };
 }
@@ -643,8 +739,10 @@ const TOOLS: ToolDef[] = [
     name: "waiters",
     description:
       "Рейтинг официантов за период: выручка, число чеков, средний чек (выручка/чеки), " +
-      "сортировка по выручке, топ-15 и сколько официантов всего. Можно отфильтровать по ресторану. " +
-      "Только продажи, без зарплат.",
+      "гости, гостей на чек, выручка на гостя, отработанные часы (по явкам iiko; null, если " +
+      "официант не сопоставлен с сотрудником или явок за период нет) и выручка в час. " +
+      "Сортировка по выручке, топ-15 и сколько официантов всего. Можно отфильтровать по ресторану. " +
+      "Только продажи и часы, без зарплат.",
     inputSchema: {
       type: "object",
       properties: {
