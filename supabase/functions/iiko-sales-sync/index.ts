@@ -29,6 +29,10 @@
 // (verify_jwt=true) и x-cron-secret (свой секрет, как у iiko-stock-sync).
 // Ручной бэкфил: GET/POST с ?from=YYYY-MM-DD&to=YYYY-MM-DD (или тем же в
 // JSON-теле) — тоже требует x-cron-secret, максимум 31 день за вызов.
+//
+// Второй OLAP-запрос того же прогона — продажи по официантам →
+// waiter_sales_daily (RPC replace_waiter_sales), отдельная строка data_loads
+// source='iiko-waiter-sales'; его сбой не ломает загрузку блюд.
 
 import { createClient } from "jsr:@supabase/supabase-js@2";
 
@@ -41,6 +45,7 @@ const supabase = createClient(
 const IIKO_BASE = "https://redman-co.iiko.it/resto/api";
 const MSK_OFFSET_MS = 3 * 60 * 60 * 1000; // рестораны живут по Москве (без DST)
 const SOURCE = "iiko-sales-sync";
+const WAITER_SOURCE = "iiko-waiter-sales";
 const MAX_BACKFILL_DAYS = 31;
 
 // ------------------------------------------------------------------ Секреты
@@ -286,6 +291,79 @@ async function syncSalesRange(
   };
 }
 
+// ------------------------------------------------- Продажи по официантам
+
+// Реальные поля iiko SALES (проверено живым запросом): OrderWaiter.Name —
+// официант заказа, UniqOrderId.OrdersCount — число чеков, GuestNum — гости,
+// DishAmountInt — количество блюд, DishDiscountSumInt — выручка со скидкой.
+async function syncWaiterSalesRange(
+  token: string,
+  from: string,
+  to: string,
+): Promise<{ sourceRows: number; importedRows: number; unmatchedDepartments: string[] }> {
+  const unitByDepartment = await fetchUnitByDepartment();
+  const raw = await fetchOlapJson(token, {
+    reportType: "SALES",
+    buildSummary: "false",
+    groupByRowFields: ["OpenDate.Typed", "Department", "OrderWaiter.Name"],
+    aggregateFields: [
+      "DishDiscountSumInt",
+      "UniqOrderId.OrdersCount",
+      "GuestNum",
+      "DishAmountInt",
+    ],
+    filters: {
+      "OpenDate.Typed": {
+        filterType: "DateRange",
+        periodType: "CUSTOM",
+        from,
+        to,
+        includeLow: true,
+        includeHigh: true,
+      },
+      OrderDeleted: { filterType: "IncludeValues", values: ["NOT_DELETED"] },
+      DeletedWithWriteoff: { filterType: "IncludeValues", values: ["NOT_DELETED"] },
+      Storned: { filterType: "IncludeValues", values: ["FALSE"] },
+    },
+  });
+  const olapRows = (JSON.parse(raw) as { data?: OlapRow[] }).data ?? [];
+
+  const unmatched = new Set<string>();
+  const rows: Record<string, unknown>[] = [];
+  for (const r of olapRows) {
+    const department = asText(r["Department"]);
+    const saleDate = asText(r["OpenDate.Typed"])?.slice(0, 10);
+    const waiter = asText(r["OrderWaiter.Name"]);
+    if (!department || !saleDate || !waiter) continue;
+    const unitId = unitByDepartment.get(department);
+    if (!unitId) {
+      unmatched.add(department);
+      continue;
+    }
+    rows.push({
+      sale_date: saleDate,
+      business_unit_id: unitId,
+      waiter_name: waiter,
+      revenue: asNumber(r["DishDiscountSumInt"]),
+      orders_count: Math.round(asNumber(r["UniqOrderId.OrdersCount"])),
+      guests: Math.round(asNumber(r["GuestNum"])),
+      dishes_count: asNumber(r["DishAmountInt"]),
+    });
+  }
+
+  const { data: replaced, error } = await supabase.rpc("replace_waiter_sales", {
+    p_date_from: from,
+    p_date_to: to,
+    p_rows: rows,
+  });
+  if (error) throw new Error(`replace_waiter_sales: ${error.message}`);
+  return {
+    sourceRows: olapRows.length,
+    importedRows: (replaced as number | null) ?? rows.length,
+    unmatchedDepartments: Array.from(unmatched),
+  };
+}
+
 // ------------------------------------------------------------- Диапазон дат
 
 async function resolveRange(req: Request): Promise<{ from: string; to: string }> {
@@ -363,11 +441,44 @@ Deno.serve(async (req) => {
       },
     });
 
+    // Второй OLAP-запрос ночного прогона: продажи по официантам. Сбой здесь
+    // не должен ронять уже загруженные блюда — пишем отдельную строку data_loads.
+    let waiters: Record<string, unknown>;
+    try {
+      const w = await withIikoSession((token) => syncWaiterSalesRange(token, from, to));
+      await supabase.from("data_loads").insert({
+        source: WAITER_SOURCE,
+        data_date: to,
+        rows_count: w.importedRows,
+        status: "ok",
+        details: {
+          from,
+          to,
+          source_row_count: w.sourceRows,
+          unmatched_departments: w.unmatchedDepartments,
+        },
+      });
+      waiters = { ok: true, source_row_count: w.sourceRows, imported_row_count: w.importedRows };
+    } catch (waiterError) {
+      const message = waiterError instanceof Error ? waiterError.message : String(waiterError);
+      console.error("iiko-sales-sync waiters error:", message);
+      await supabase.from("data_loads").insert({
+        source: WAITER_SOURCE,
+        data_date: to,
+        rows_count: null,
+        status: "error",
+        error: message,
+        details: { from, to },
+      });
+      waiters = { ok: false, error: message };
+    }
+
     return new Response(
       JSON.stringify({
         ok: true,
         from,
         to,
+        waiters,
         source_row_count: result.sourceRows,
         imported_row_count: result.importedRows,
         unmatched_departments: result.unmatchedDepartments,

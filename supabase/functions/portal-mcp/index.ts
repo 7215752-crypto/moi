@@ -41,7 +41,7 @@ const supabase = createClient(
 );
 
 const SERVER_NAME = "portal-mcp";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
@@ -457,6 +457,94 @@ async function toolSales(
   };
 }
 
+type WaiterRow = {
+  waiter_name: string;
+  business_unit_id: string;
+  revenue: number;
+  orders_count: number;
+};
+
+// Рейтинг официантов: выручка/чеки/средний чек по waiter_sales_daily за период.
+// Только продажи — без зарплат и ставок. Если официант работал в нескольких
+// ресторанах, итог суммируется по имени (при фильтре по ресторану — только он).
+async function toolWaiters(
+  args: { from?: string; to?: string; restaurant?: string },
+): Promise<unknown> {
+  const from = args.from?.trim() ?? "";
+  const to = args.to?.trim() ?? "";
+  if (!from || !isIsoDate(from)) {
+    throw new Error("Параметр from обязателен, формат YYYY-MM-DD.");
+  }
+  if (!to || !isIsoDate(to)) {
+    throw new Error("Параметр to обязателен, формат YYYY-MM-DD.");
+  }
+  if (from > to) throw new Error("from не может быть позже to.");
+
+  let unitId: string | null = null;
+  let unitName: string | null = null;
+  if (args.restaurant?.trim()) {
+    const unit = await findRestaurant(args.restaurant);
+    unitId = unit.id;
+    unitName = unit.name;
+  }
+
+  const rows: WaiterRow[] = [];
+  const pageSize = 1000;
+  for (let offset = 0; ; offset += pageSize) {
+    let q = supabase
+      .from("waiter_sales_daily")
+      .select("waiter_name, business_unit_id, revenue, orders_count")
+      .gte("sale_date", from)
+      .lte("sale_date", to)
+      .order("sale_date")
+      .order("business_unit_id")
+      .order("waiter_name")
+      .range(offset, offset + pageSize - 1);
+    if (unitId) q = q.eq("business_unit_id", unitId);
+    const { data, error } = await q;
+    if (error) throw new Error(`waiter_sales_daily: ${error.message}`);
+    rows.push(...((data ?? []) as WaiterRow[]));
+    if (!data || data.length < pageSize) break;
+  }
+
+  if (rows.length === 0) {
+    return {
+      from,
+      to,
+      restaurant: unitName ?? "все рестораны",
+      message: "Продаж по официантам за этот период нет (возможно, данные ещё не загружены).",
+      top_waiters: [],
+    };
+  }
+
+  const byWaiter = new Map<string, { revenue: number; orders: number }>();
+  for (const r of rows) {
+    const acc = byWaiter.get(r.waiter_name) ?? { revenue: 0, orders: 0 };
+    acc.revenue += Number(r.revenue) || 0;
+    acc.orders += Number(r.orders_count) || 0;
+    byWaiter.set(r.waiter_name, acc);
+  }
+
+  const all = Array.from(byWaiter.entries())
+    .map(([name, v]) => ({
+      waiter: name,
+      revenue_rub: round2(v.revenue),
+      orders_count: v.orders,
+      avg_check_rub: v.orders > 0 ? round2(v.revenue / v.orders) : 0,
+    }))
+    .sort((a, b) => b.revenue_rub - a.revenue_rub);
+
+  return {
+    from,
+    to,
+    restaurant: unitName ?? "все рестораны",
+    waiters_total: all.length,
+    total_revenue_rub: round2(all.reduce((s, w) => s + w.revenue_rub, 0)),
+    total_orders_count: all.reduce((s, w) => s + w.orders_count, 0),
+    top_waiters: all.slice(0, 15),
+  };
+}
+
 async function toolDataFreshness(): Promise<unknown> {
   const { data, error } = await supabase
     .from("data_loads")
@@ -550,6 +638,28 @@ const TOOLS: ToolDef[] = [
     },
     handler: (args) =>
       toolSales(args as { from?: string; to?: string; restaurant?: string }),
+  },
+  {
+    name: "waiters",
+    description:
+      "Рейтинг официантов за период: выручка, число чеков, средний чек (выручка/чеки), " +
+      "сортировка по выручке, топ-15 и сколько официантов всего. Можно отфильтровать по ресторану. " +
+      "Только продажи, без зарплат.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        from: { type: "string", description: "Начало периода, YYYY-MM-DD." },
+        to: { type: "string", description: "Конец периода, YYYY-MM-DD." },
+        restaurant: {
+          type: "string",
+          description: "Название или код ресторана, например «Pastrama» или «BMB». Без него — все рестораны.",
+        },
+      },
+      required: ["from", "to"],
+      additionalProperties: false,
+    },
+    handler: (args) =>
+      toolWaiters(args as { from?: string; to?: string; restaurant?: string }),
   },
   {
     name: "data_freshness",
