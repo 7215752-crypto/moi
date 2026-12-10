@@ -3155,3 +3155,31 @@ h3 {
   }
 }
 
+/* --- Шапка на средних экранах (ноутбук 1366–1560px) --- */
+/* 11 пунктов меню не помещаются в одну строку: без переноса блок
+   с именем и «Выйти» выталкивается за правый край экрана. */
+
+.header-left {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-wrap: wrap;
+}
+
+.header-nav {
+  flex-wrap: wrap;
+}
+
+.header-right {
+  flex-shrink: 0;
+}
+
+@media (max-width: 1560px) {
+  .header-left {
+    gap: 18px;
+  }
+
+  .nav-link {
+    padding: 0 10px;
+  }
+}
+
