@@ -62,6 +62,16 @@ export function SiteHeader({
       label: "Документы",
       active: pathname.startsWith("/docs"),
     },
+    {
+      href: "/tasks",
+      label: "Поручения",
+      active: pathname.startsWith("/tasks"),
+    },
+    {
+      href: "/meetings",
+      label: "Встречи",
+      active: pathname.startsWith("/meetings"),
+    },
     // Склад и акции — пока только owner/accountant (RLS и сами страницы
     // ограничивают manager тоже), поэтому и пункты меню показываем только им,
     // чтобы не вести на страницу, с которой всё равно отредиректит на /dashboard.
@@ -76,6 +86,16 @@ export function SiteHeader({
             href: "/promotions",
             label: "Акции",
             active: pathname.startsWith("/promotions"),
+          },
+          {
+            href: "/foodcost",
+            label: "Фудкост",
+            active: pathname.startsWith("/foodcost"),
+          },
+          {
+            href: "/analytics/lfl",
+            label: "LFL",
+            active: pathname.startsWith("/analytics/lfl"),
           },
         ]
       : []),
