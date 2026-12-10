@@ -189,6 +189,14 @@ h3 {
   font-weight: 700;
 }
 
+/* Логотип-картинка вместо буквы: фон не нужен, размеры задаёт сам SVG. */
+.mini-brand-mark--logo {
+  background: transparent;
+  width: auto !important;
+  height: auto !important;
+  border-radius: 0;
+}
+
 .brand-mark {
   width: 56px;
   height: 56px;
@@ -2877,5 +2885,113 @@ h3 {
   .payroll-table.keep-columns td:nth-child(2) {
     display: table-cell;
   }
+}
+
+/* ---- Поручения и протоколы встреч ---- */
+
+.task-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.task-head h3 {
+  margin: 0;
+  line-height: 1.4;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.task-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  margin-top: 8px;
+  color: var(--muted);
+  font-size: 13px;
+}
+
+.task-meta strong {
+  color: var(--ink);
+}
+
+.task-text {
+  margin: 10px 0 0;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.task-card.overdue,
+.metric-card.overdue {
+  border-color: var(--danger);
+}
+
+.metric-card.overdue strong,
+.status-overdue {
+  color: var(--danger);
+}
+
+.status-overdue {
+  background: var(--danger-soft);
+}
+
+.task-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  margin-top: 14px;
+}
+
+.task-actions .task-note {
+  flex: 1;
+  min-width: 200px;
+}
+
+.task-more {
+  margin-top: 14px;
+}
+
+.task-more > summary {
+  color: var(--muted);
+  cursor: pointer;
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.task-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 16px;
+}
+
+.task-form label {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.task-form .form-input {
+  width: 100%;
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.task-form textarea.form-input {
+  resize: vertical;
+}
+
+.task-empty {
+  margin-top: 16px;
+}
+
+.task-back {
+  margin-top: 16px;
 }
 
