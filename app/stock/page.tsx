@@ -4,9 +4,15 @@ import { SiteHeader } from "@/components/site-header";
 import { requireUser } from "@/lib/auth";
 import { formatAmountCell, formatDate, formatMoneyWhole } from "@/lib/format";
 import { toNumber, todayMskIso } from "@/lib/dish-sales";
+import { loadFoodcostRules } from "@/lib/foodcost";
 
 // Источник в data_loads — см. supabase/functions/iiko-stock-sync/index.ts (SOURCE).
 const SOURCE = "iiko_stock_snapshot";
+
+// Значения фильтра «Группа», не являющиеся id корневой группы.
+const GROUP_FOOD = "food";
+const GROUP_NON_FOOD = "nonfood";
+const GROUP_NONE = "none";
 
 type Props = {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
@@ -24,6 +30,13 @@ type IikoProductRow = {
   id: string;
   name: string;
   main_unit: string | null;
+  parent_group_id: string | null;
+};
+
+type GroupRootRow = {
+  group_id: string;
+  root_id: string;
+  root_name: string;
 };
 
 type DataLoadRow = {
@@ -40,6 +53,8 @@ type EnrichedRow = {
   productId: string;
   name: string | null;
   unit: string | null;
+  rootId: string | null;
+  rootName: string | null;
   amount: number;
   sum: number | null;
 };
@@ -115,7 +130,7 @@ export default async function StockPage({ searchParams }: Props) {
     redirect("/dashboard");
   }
 
-  const [lastLoadResult, okLoadsResult, products] = await Promise.all([
+  const [lastLoadResult, okLoadsResult, products, groupRoots, rules] = await Promise.all([
     supabase
       .from("data_loads")
       .select("data_date, loaded_at, status, rows_count, error")
@@ -133,10 +148,18 @@ export default async function StockPage({ searchParams }: Props) {
     fetchAllRows<IikoProductRow>("справочник товаров", (from, to) =>
       supabase
         .from("iiko_products")
-        .select("id, name, main_unit")
+        .select("id, name, main_unit, parent_group_id")
         .order("id")
         .range(from, to),
     ),
+    fetchAllRows<GroupRootRow>("группы товаров", (from, to) =>
+      supabase
+        .from("iiko_product_group_roots")
+        .select("group_id, root_id, root_name")
+        .order("group_id")
+        .range(from, to),
+    ),
+    loadFoodcostRules(supabase),
   ]);
 
   if (lastLoadResult.error) {
@@ -161,9 +184,19 @@ export default async function StockPage({ searchParams }: Props) {
   const selectedDate: string | null =
     dateParam && availableDates.includes(dateParam) ? dateParam : availableDates[0] ?? null;
 
-  const productMap = new Map<string, { name: string; unit: string | null }>();
+  const rootByGroup = new Map(groupRoots.map((row) => [row.group_id, row]));
+  const productMap = new Map<
+    string,
+    { name: string; unit: string | null; rootId: string | null; rootName: string | null }
+  >();
   for (const product of products) {
-    productMap.set(product.id, { name: product.name, unit: product.main_unit ?? null });
+    const root = product.parent_group_id ? rootByGroup.get(product.parent_group_id) : undefined;
+    productMap.set(product.id, {
+      name: product.name,
+      unit: product.main_unit ?? null,
+      rootId: root?.root_id ?? null,
+      rootName: root?.root_name ?? null,
+    });
   }
 
   const lastLoadedAt = lastLoad
@@ -196,6 +229,8 @@ export default async function StockPage({ searchParams }: Props) {
         productId: row.product_id,
         name: product?.name ?? null,
         unit: product?.unit ?? null,
+        rootId: product?.rootId ?? null,
+        rootName: product?.rootName ?? null,
         amount: toNumber(row.amount),
         sum: row.sum === null ? null : toNumber(row.sum),
       };
@@ -215,12 +250,53 @@ export default async function StockPage({ searchParams }: Props) {
   const selectedStore = storesForSelect.find((store) => store.id === storeParam) ?? null;
   const selectedStoreId = selectedStore?.id ?? null;
 
-  const scopeRows = selectedStoreId
+  const storeRows = selectedStoreId
     ? enrichedRows.filter((row) => row.storeId === selectedStoreId)
     : enrichedRows;
 
-  // Метрики считаем по scope (дата + склад) до поиска — как на /analytics,
-  // чтобы карточки сверху не «прыгали» при вводе текста в поиск.
+  // Фильтр «Группа»: корневые группы iiko, которые есть в выбранном складе, и
+  // два сводных пункта «продукты / не продукты» по списку из app_rules.
+  const groupsForSelect = Array.from(
+    new Map(
+      storeRows
+        .filter((row) => row.rootId !== null)
+        .map((row) => [row.rootId as string, row.rootName as string]),
+    ).entries(),
+  )
+    .map(([id, name]) => ({ id, name }))
+    .sort((a, b) => a.name.localeCompare(b.name, "ru"));
+  const hasUngrouped = storeRows.some((row) => row.rootId === null);
+
+  const groupParam = firstParam(query.group) ?? "";
+  const selectedGroup =
+    groupParam === GROUP_FOOD ||
+    groupParam === GROUP_NON_FOOD ||
+    (groupParam === GROUP_NONE && hasUngrouped) ||
+    groupsForSelect.some((group) => group.id === groupParam)
+      ? groupParam
+      : "";
+  const selectedGroupName =
+    selectedGroup === GROUP_FOOD
+      ? "только продукты"
+      : selectedGroup === GROUP_NON_FOOD
+        ? "всё, кроме продуктов"
+        : selectedGroup === GROUP_NONE
+          ? "без группы"
+          : (groupsForSelect.find((group) => group.id === selectedGroup)?.name ?? null);
+
+  const isNonFood = (row: EnrichedRow) =>
+    row.rootId !== null && rules.nonFoodGroupIds.has(row.rootId);
+  const scopeRows = !selectedGroup
+    ? storeRows
+    : storeRows.filter((row) => {
+        if (selectedGroup === GROUP_FOOD) return !isNonFood(row);
+        if (selectedGroup === GROUP_NON_FOOD) return isNonFood(row);
+        if (selectedGroup === GROUP_NONE) return row.rootId === null;
+        return row.rootId === selectedGroup;
+      });
+
+  // Метрики считаем по scope (дата + склад + группа) до поиска — как на
+  // /analytics, чтобы карточки сверху не «прыгали» при вводе текста в поиск.
   const searchText = (firstParam(query.q) ?? "").trim();
   const searchLower = searchText.toLowerCase();
   const filteredRows = searchLower
@@ -261,7 +337,8 @@ export default async function StockPage({ searchParams }: Props) {
     }))
     .sort((a, b) => a.storeName.localeCompare(b.storeName, "ru"));
 
-  const defaultOpen = Boolean(selectedStoreId) || searchLower.length > 0;
+  const defaultOpen =
+    Boolean(selectedStoreId) || searchLower.length > 0 || Boolean(selectedGroup);
 
   return (
     <div className="app-shell">
@@ -281,7 +358,7 @@ export default async function StockPage({ searchParams }: Props) {
               {selectedDate
                 ? `Остатки по складам из iiko: снимок на ${formatDate(selectedDate)}${
                     selectedStore ? ` · ${selectedStore.name}` : " · все склады"
-                  }`
+                  }${selectedGroupName ? ` · ${selectedGroupName}` : ""}`
                 : "Остатки по складам из iiko."}
             </p>
           </div>
@@ -314,7 +391,7 @@ export default async function StockPage({ searchParams }: Props) {
           <>
             <section className="analytics-toolbar">
               <form
-                key={`${selectedDate}|${selectedStoreId ?? "all"}|${searchText}`}
+                key={`${selectedDate}|${selectedStoreId ?? "all"}|${selectedGroup}|${searchText}`}
                 className="analytics-filter-inline"
                 method="get"
                 action="/stock"
@@ -333,6 +410,19 @@ export default async function StockPage({ searchParams }: Props) {
                       {store.name}
                     </option>
                   ))}
+                </select>
+                <select name="group" defaultValue={selectedGroup} aria-label="Группа">
+                  <option value="">Все группы</option>
+                  <option value={GROUP_FOOD}>Только продукты (еда и напитки)</option>
+                  <option value={GROUP_NON_FOOD}>Всё, кроме продуктов</option>
+                  <optgroup label="Группы iiko">
+                    {groupsForSelect.map((group) => (
+                      <option key={group.id} value={group.id}>
+                        {group.name}
+                      </option>
+                    ))}
+                    {hasUngrouped && <option value={GROUP_NONE}>Без группы</option>}
+                  </optgroup>
                 </select>
                 <input
                   className="form-input"
@@ -356,7 +446,10 @@ export default async function StockPage({ searchParams }: Props) {
               <article className="metric-card">
                 <span>Позиций</span>
                 <strong>{formatAmountCell(itemsCount)}</strong>
-                <small>строк в снимке{selectedStoreId ? " по складу" : ""}</small>
+                <small>
+                  строк в снимке{selectedStoreId ? " по складу" : ""}
+                  {selectedGroup ? " и группе" : ""}
+                </small>
               </article>
               <article className="metric-card">
                 <span>Складов</span>
@@ -385,7 +478,9 @@ export default async function StockPage({ searchParams }: Props) {
                 <div className="empty-state">
                   {searchText
                     ? `Ничего не найдено по запросу «${searchText}».`
-                    : "На выбранную дату и склад позиций нет."}
+                    : selectedGroup
+                      ? "На выбранную дату, склад и группу позиций нет."
+                      : "На выбранную дату и склад позиций нет."}
                 </div>
               </section>
             ) : (

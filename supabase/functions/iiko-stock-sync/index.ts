@@ -4,12 +4,15 @@
 // Логинится в iikoServer (sha1-пароль, lib/iiko/server-client.ts — тот же
 // сервер и способ авторизации), обновляет справочник номенклатуры
 // (iiko_products — все типы: GOODS/DISH/PREPARED/MODIFIER/SERVICE…, не
-// только блюда — см. syncProducts), справочник складов (iiko_stores) из
-// /corporation/stores, забирает остатки на конец вчерашнего дня из
-// /v2/reports/balance/stores, заменяет снимок за дату одной транзакцией
-// (RPC replace_stock_snapshot: delete+insert) и последней строкой — в
-// успехе и в ошибке — пишет журнал загрузок (data_loads). Сессия iiko
-// всегда закрывается в finally (withIikoSession) — лицензию не занимает.
+// только блюда — см. syncProducts), группы номенклатуры (iiko_product_groups),
+// справочник складов (iiko_stores) из /corporation/stores, забирает остатки на
+// конец вчерашнего дня из /v2/reports/balance/stores, заменяет снимок за дату
+// одной транзакцией (RPC replace_stock_snapshot: delete+insert) и последней
+// строкой — в успехе и в ошибке — пишет журнал загрузок (data_loads). Сессия
+// iiko всегда закрывается в finally (withIikoSession) — лицензию не занимает.
+//
+// Ручное обновление только справочников (без перезаписи снимка остатков):
+// тело запроса {"catalog_only": true}.
 //
 // Запуск: pg_cron (04:30 МСК) → pg_net.http_post с заголовком Authorization:
 // Bearer <publishable key> (проходит проверку JWT платформы — verify_jwt=
@@ -32,6 +35,7 @@ const IIKO_BASE = "https://redman-co.iiko.it/resto/api";
 const MSK_OFFSET_MS = 3 * 60 * 60 * 1000; // рестораны живут по Москве (без DST)
 const SOURCE = "iiko_stock_snapshot";
 const PRODUCTS_SOURCE = "iiko_products_sync";
+const GROUPS_SOURCE = "iiko_product_groups_sync";
 
 // ------------------------------------------------------------------ Секреты
 
@@ -186,6 +190,7 @@ async function syncProducts(token: string): Promise<number> {
       mainUnit?: string;
       type?: string;
       deleted?: boolean;
+      parent?: string | null;
     }>
   )
     .filter((p) => p.id && p.name && !p.deleted)
@@ -194,6 +199,7 @@ async function syncProducts(token: string): Promise<number> {
       name: p.name as string,
       main_unit: p.mainUnit ? (unitNameById.get(p.mainUnit) ?? null) : null,
       product_type: p.type ?? null,
+      parent_group_id: p.parent ?? null,
       updated_at: new Date().toISOString(),
     }));
 
@@ -208,6 +214,44 @@ async function syncProducts(token: string): Promise<number> {
   }
 
   return products.length;
+}
+
+// Дерево групп номенклатуры. Удалённые группы тоже берём: у товаров может
+// остаться ссылка на них, а без них цепочка до корневой группы рвётся.
+async function syncProductGroups(token: string): Promise<number> {
+  const raw = await fetchText(
+    token,
+    "/v2/entities/products/group/list?includeDeleted=true",
+    "v2/entities/products/group/list",
+  );
+  const groups = (
+    JSON.parse(raw) as Array<{
+      id?: string;
+      name?: string;
+      parent?: string | null;
+      deleted?: boolean;
+    }>
+  )
+    .filter((g) => g.id && g.name)
+    .map((g) => ({
+      id: g.id as string,
+      name: g.name as string,
+      parent_id: g.parent ?? null,
+      is_deleted: Boolean(g.deleted),
+      updated_at: new Date().toISOString(),
+    }));
+
+  if (groups.length === 0) {
+    throw new Error("v2/entities/products/group/list вернул 0 записей (пустой или неожиданный JSON)");
+  }
+
+  for (let i = 0; i < groups.length; i += 500) {
+    const chunk = groups.slice(i, i + 500);
+    const { error } = await supabase.from("iiko_product_groups").upsert(chunk, { onConflict: "id" });
+    if (error) throw new Error(`Запись iiko_product_groups: ${error.message}`);
+  }
+
+  return groups.length;
 }
 
 async function syncStores(token: string): Promise<number> {
@@ -279,11 +323,14 @@ Deno.serve(async (req) => {
     return new Response("forbidden", { status: 403 });
   }
 
+  const body = await req.json().catch(() => ({}));
+  const catalogOnly = body?.catalog_only === true;
   const snapshotDate = yesterdayMsk();
   const loadId = crypto.randomUUID();
   let storesCount = 0;
   let rowsCount = 0;
   let productsCount = 0;
+  let groupsCount = 0;
 
   try {
     await withIikoSession(async (token) => {
@@ -310,7 +357,30 @@ Deno.serve(async (req) => {
         });
       }
 
+      // Группы номенклатуры — так же не должны ронять снимок.
+      try {
+        groupsCount = await syncProductGroups(token);
+        await supabase.from("data_loads").insert({
+          source: GROUPS_SOURCE,
+          data_date: isoDate(mskNow()),
+          rows_count: groupsCount,
+          status: "ok",
+        });
+      } catch (error) {
+        const message = error instanceof Error ? error.message : String(error);
+        console.error("iiko_product_groups_sync error:", message);
+        await supabase.from("data_loads").insert({
+          source: GROUPS_SOURCE,
+          data_date: isoDate(mskNow()),
+          rows_count: null,
+          status: "error",
+          error: message,
+        });
+      }
+
       storesCount = await syncStores(token);
+
+      if (catalogOnly) return;
 
       // Таймстамп конца вчерашнего дня: автоматический акт реализации в iiko
       // проходит после 23:00, поэтому берём 23:59:59, а не полночь.
@@ -348,6 +418,19 @@ Deno.serve(async (req) => {
       rowsCount = (replaced as number | null) ?? rows.length;
     });
 
+    if (catalogOnly) {
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          catalog_only: true,
+          stores_count: storesCount,
+          products_count: productsCount,
+          groups_count: groupsCount,
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     await supabase.from("data_loads").insert({
       id: loadId,
       source: SOURCE,
@@ -364,21 +447,26 @@ Deno.serve(async (req) => {
         stores_count: storesCount,
         rows_count: rowsCount,
         products_count: productsCount,
+        groups_count: groupsCount,
       }),
       { headers: { "Content-Type": "application/json" } },
     );
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     console.error("iiko-stock-sync error:", message);
-    await supabase.from("data_loads").insert({
-      id: loadId,
-      source: SOURCE,
-      data_date: snapshotDate,
-      rows_count: null,
-      status: "error",
-      error: message,
-      details: { stores_count: storesCount, products_count: productsCount },
-    });
+    // Ручное обновление справочников снимок не трогает — и не должно выглядеть
+    // на /stock как сбой ночной загрузки остатков.
+    if (!catalogOnly) {
+      await supabase.from("data_loads").insert({
+        id: loadId,
+        source: SOURCE,
+        data_date: snapshotDate,
+        rows_count: null,
+        status: "error",
+        error: message,
+        details: { stores_count: storesCount, products_count: productsCount },
+      });
+    }
     return new Response(JSON.stringify({ ok: false, error: message }), {
       status: 500,
       headers: { "Content-Type": "application/json" },
