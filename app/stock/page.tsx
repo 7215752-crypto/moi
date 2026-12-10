@@ -84,6 +84,26 @@ function formatStockAmount(value: number): string {
   return value.toLocaleString("ru-RU", { maximumFractionDigits: 3 });
 }
 
+// PostgREST отдаёт максимум 1000 строк на запрос (серверный потолок проекта),
+// .limit(5000) его не поднимает — большие выборки дочитываем постранично.
+const PAGE_SIZE = 1000;
+
+type PageResult = { data: unknown; error: { message: string } | null };
+
+async function fetchAllRows<T>(
+  what: string,
+  build: (from: number, to: number) => PromiseLike<PageResult>,
+): Promise<T[]> {
+  const all: T[] = [];
+  for (let from = 0; ; from += PAGE_SIZE) {
+    const { data, error } = await build(from, from + PAGE_SIZE - 1);
+    if (error) throw new Error(`Не удалось загрузить ${what}: ${error.message}`);
+    const page = (data ?? []) as T[];
+    all.push(...page);
+    if (page.length < PAGE_SIZE) return all;
+  }
+}
+
 export default async function StockPage({ searchParams }: Props) {
   const query = await searchParams;
   const { supabase, profile } = await requireUser();
@@ -95,7 +115,7 @@ export default async function StockPage({ searchParams }: Props) {
     redirect("/dashboard");
   }
 
-  const [lastLoadResult, okLoadsResult, productsResult] = await Promise.all([
+  const [lastLoadResult, okLoadsResult, products] = await Promise.all([
     supabase
       .from("data_loads")
       .select("data_date, loaded_at, status, rows_count, error")
@@ -110,7 +130,13 @@ export default async function StockPage({ searchParams }: Props) {
       .eq("status", "ok")
       .order("data_date", { ascending: false })
       .limit(200),
-    supabase.from("iiko_products").select("id, name, main_unit").limit(5000),
+    fetchAllRows<IikoProductRow>("справочник товаров", (from, to) =>
+      supabase
+        .from("iiko_products")
+        .select("id, name, main_unit")
+        .order("id")
+        .range(from, to),
+    ),
   ]);
 
   if (lastLoadResult.error) {
@@ -118,9 +144,6 @@ export default async function StockPage({ searchParams }: Props) {
   }
   if (okLoadsResult.error) {
     throw new Error(`Не удалось загрузить список дат снимков: ${okLoadsResult.error.message}`);
-  }
-  if (productsResult.error) {
-    throw new Error(`Не удалось загрузить справочник товаров: ${productsResult.error.message}`);
   }
 
   const lastLoad = lastLoadResult.data as DataLoadRow | null;
@@ -139,7 +162,7 @@ export default async function StockPage({ searchParams }: Props) {
     dateParam && availableDates.includes(dateParam) ? dateParam : availableDates[0] ?? null;
 
   const productMap = new Map<string, { name: string; unit: string | null }>();
-  for (const product of (productsResult.data ?? []) as IikoProductRow[]) {
+  for (const product of products) {
     productMap.set(product.id, { name: product.name, unit: product.main_unit ?? null });
   }
 
@@ -155,17 +178,17 @@ export default async function StockPage({ searchParams }: Props) {
 
   let enrichedRows: EnrichedRow[] = [];
   if (selectedDate) {
-    const snapshotResult = await supabase
-      .from("stock_snapshots")
-      .select("store_id, store_name, product_id, amount, sum")
-      .eq("snapshot_date", selectedDate)
-      .limit(5000);
+    const snapshotRows = await fetchAllRows<StockSnapshotRow>("остатки", (from, to) =>
+      supabase
+        .from("stock_snapshots")
+        .select("store_id, store_name, product_id, amount, sum")
+        .eq("snapshot_date", selectedDate)
+        .order("store_id")
+        .order("product_id")
+        .range(from, to),
+    );
 
-    if (snapshotResult.error) {
-      throw new Error(`Не удалось загрузить остатки: ${snapshotResult.error.message}`);
-    }
-
-    enrichedRows = ((snapshotResult.data ?? []) as StockSnapshotRow[]).map((row) => {
+    enrichedRows = snapshotRows.map((row) => {
       const product = productMap.get(row.product_id);
       return {
         storeId: row.store_id,
