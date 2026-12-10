@@ -2800,3 +2800,82 @@ h3 {
   }
 }
 
+/* ---- Акции ---- */
+
+.promo-form {
+  display: grid;
+  gap: 16px;
+  max-width: 880px;
+}
+
+.promo-field {
+  display: grid;
+  gap: 6px;
+  color: var(--muted);
+  font-size: 13px;
+  font-weight: 700;
+}
+
+.promo-field .form-input,
+.promo-field .promo-checks,
+.promo-field .promo-suggestions {
+  color: var(--ink);
+  font-size: 14px;
+  font-weight: 400;
+}
+
+.promo-field > small {
+  font-weight: 400;
+}
+
+.promo-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: stretch;
+  gap: 10px;
+}
+
+.promo-search {
+  flex: 1;
+  min-width: 200px;
+}
+
+.promo-checks {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 18px;
+}
+
+.promo-checks label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  cursor: pointer;
+}
+
+.promo-suggestions {
+  display: grid;
+  gap: 6px;
+}
+
+.promo-suggestions .plain-row {
+  align-items: center;
+}
+
+.promo-suggestions small {
+  display: block;
+  color: var(--muted);
+}
+
+.promo-mechanics {
+  white-space: pre-line;
+}
+
+@media (max-width: 720px) {
+  /* В сравнении периодов 2-я колонка — цифры, прятать её нельзя. */
+  .payroll-table.keep-columns th:nth-child(2),
+  .payroll-table.keep-columns td:nth-child(2) {
+    display: table-cell;
+  }
+}
+
