@@ -301,31 +301,37 @@ export default async function LflPage() {
   // Последний день отчёта — конец текущей недели (null, пока продаж нет совсем).
   const asof = periodRows.find((row) => row.period_key === "week_cur")?.date_to ?? null;
 
-  // По запросу на период: так каждый укладывается в таймаут (см. миграцию).
-  const [salesResults, yoyResult] = await Promise.all([
-    Promise.all(
-      periodRows.map((row) =>
-        supabase.rpc("lfl_sales", { p_from: row.date_from, p_to: row.date_to }),
-      ),
-    ),
-    supabase.rpc("lfl_yoy", { p_asof: asof }),
-  ]);
+  // По запросу на отрезок и не больше двух сразу: месяц под RLS считается около
+  // 2 с, и восемь одновременных запросов подбираются к таймауту 8 с.
+  // Совпадающие отрезки (в конце месяца, по воскресеньям) запрашиваем один раз.
+  const rangeKey = (row: PeriodRow) => `${row.date_from}..${row.date_to}`;
+  const ranges = Array.from(new Map(periodRows.map((row) => [rangeKey(row), row])).values());
+  const salesByRange = new Map<string, SalesRow[]>();
+  for (let index = 0; index < ranges.length; index += 2) {
+    await Promise.all(
+      ranges.slice(index, index + 2).map(async (row) => {
+        const { data, error } = await supabase.rpc("lfl_sales", {
+          p_from: row.date_from,
+          p_to: row.date_to,
+        });
+        if (error) throw new Error(`Не удалось загрузить продажи за период: ${error.message}`);
+        salesByRange.set(rangeKey(row), (data ?? []) as SalesRow[]);
+      }),
+    );
+  }
 
   const periods = {} as Record<PeriodKey, Period>;
   const weekNumbers = {} as Record<PeriodKey, number>;
-  periodRows.forEach((row, index) => {
-    const result = salesResults[index];
-    if (result.error) {
-      throw new Error(`Не удалось загрузить продажи за период: ${result.error.message}`);
-    }
+  for (const row of periodRows) {
     periods[row.period_key] = toPeriod(
       row.date_from,
       row.date_to,
-      (result.data ?? []) as SalesRow[],
+      salesByRange.get(rangeKey(row)) ?? [],
     );
     weekNumbers[row.period_key] = row.iso_week;
-  });
+  }
 
+  const yoyResult = await supabase.rpc("lfl_yoy", { p_asof: asof });
   if (yoyResult.error) {
     throw new Error(`Не удалось сравнить с прошлым годом: ${yoyResult.error.message}`);
   }
