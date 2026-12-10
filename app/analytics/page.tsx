@@ -352,6 +352,11 @@ export default async function AnalyticsPage({ searchParams }: Props) {
             </p>
           </div>
           <div className="analytics-actions">
+            {["owner", "accountant"].includes(profile.role) && (
+              <Link className="action-button" href="/analytics/lfl">
+                LFL →
+              </Link>
+            )}
             <a
               className="action-button"
               href={`/api/dish-sales/export?${new URLSearchParams({
