@@ -68,10 +68,14 @@ async function getSecret(vaultName: string, envName: string): Promise<string> {
 
 type BusinessUnit = { id: string; code: string; name: string };
 
-// iiko_stores.business_unit_id пока не заполнен (следующий пакет
-// ТЗ-FIN-ANALYTICS), поэтому склады к ресторану привязываем по ключевым
-// словам в названии склада. Один источник истины для list_restaurants и для
-// поиска ресторана по свободному тексту в stock()/sales().
+// iiko_stores.business_unit_id заполнен пакетом №3 ТЗ-FIN-ANALYTICS
+// (миграция iiko_stores_business_unit_backfill) — основной способ связать
+// склад с рестораном. Ключевые слова оставлены как fallback: новый склад,
+// который iiko-stock-sync подхватит в будущем через syncStores(), придёт
+// без business_unit_id (upsert не трогает эту колонку) — до следующего
+// заполнения он всё равно должен попадать в правильный ресторан. Один
+// источник истины для list_restaurants и для поиска ресторана по свободному
+// тексту в stock()/sales().
 const RESTAURANT_ALIASES: Record<string, string[]> = {
   BLOODY_MARY: ["bmb", "bloody mary", "bloody"],
   BRISKET: ["brisket", "брискет"],
@@ -117,6 +121,30 @@ async function findRestaurant(query: string): Promise<BusinessUnit> {
   throw new Error(
     `Ресторан "${query}" не найден. Доступные: ${list.map((u) => u.name).join(", ")}.`,
   );
+}
+
+// Склады ресторана: сначала по iiko_stores.business_unit_id (основной способ
+// с пакета №3), если для ресторана так ничего не нашлось — по ключевым
+// словам (fallback на случай нового склада, который ещё не привязан).
+async function storesForRestaurant(
+  unit: BusinessUnit,
+): Promise<{ ids: string[]; names: string[] }> {
+  const { data: linked, error } = await supabase
+    .from("iiko_stores")
+    .select("id, name")
+    .eq("business_unit_id", unit.id);
+  if (error) throw new Error(`iiko_stores: ${error.message}`);
+  if (linked && linked.length > 0) {
+    return { ids: linked.map((s) => s.id), names: linked.map((s) => s.name) };
+  }
+
+  const { data: unlinked, error: unlinkedError } = await supabase
+    .from("iiko_stores")
+    .select("id, name")
+    .is("business_unit_id", null);
+  if (unlinkedError) throw new Error(`iiko_stores: ${unlinkedError.message}`);
+  const matched = (unlinked ?? []).filter((s) => matchesRestaurant(unit.code, s.name));
+  return { ids: matched.map((s) => s.id), names: matched.map((s) => s.name) };
 }
 
 // ------------------------------------------------------------ Форматирование
@@ -189,6 +217,9 @@ async function stockRows(date: string, storeArg?: string): Promise<StockRow[]> {
   if (error) throw new Error(`stock_snapshots: ${error.message}`);
   if (data && data.length > 0) return data as StockRow[];
 
+  // Фильтр не совпал ни с одним складом напрямую — пробуем как ресторан
+  // целиком: его склады через iiko_stores.business_unit_id (с fallback на
+  // ключевые слова внутри storesForRestaurant).
   const restaurants = await activeRestaurants();
   const q = filter.toLowerCase();
   const matched = restaurants.find(
@@ -198,11 +229,12 @@ async function stockRows(date: string, storeArg?: string): Promise<StockRow[]> {
       u.name.toLowerCase().includes(q) ||
       matchesRestaurant(u.code, q),
   );
-  const words = matched ? RESTAURANT_ALIASES[matched.code] ?? [] : [];
-  if (words.length === 0) return [];
+  if (!matched) return [];
 
-  const orExpr = words.map((w) => `store_name.ilike.%${w}%`).join(",");
-  const { data: data2, error: error2 } = await base().or(orExpr);
+  const { ids } = await storesForRestaurant(matched);
+  if (ids.length === 0) return [];
+
+  const { data: data2, error: error2 } = await base().in("store_id", ids);
   if (error2) throw new Error(`stock_snapshots: ${error2.message}`);
   return (data2 ?? []) as StockRow[];
 }
@@ -211,14 +243,19 @@ async function toolListRestaurants(): Promise<unknown> {
   const restaurants = await activeRestaurants();
   const { data: storesData, error } = await supabase
     .from("iiko_stores")
-    .select("id, name")
+    .select("id, name, business_unit_id")
     .order("name");
   if (error) throw new Error(`iiko_stores: ${error.message}`);
   const stores = storesData ?? [];
   const matchedIds = new Set<string>();
 
   const result = restaurants.map((u) => {
-    const own = stores.filter((s) => matchesRestaurant(u.code, s.name));
+    // business_unit_id (пакет №3) — основной способ; для складов, которые
+    // iiko-stock-sync нашёл после последнего заполнения и ещё не привязал,
+    // fallback на ключевые слова в названии.
+    const own = stores.filter((s) =>
+      s.business_unit_id ? s.business_unit_id === u.id : matchesRestaurant(u.code, s.name),
+    );
     own.forEach((s) => matchedIds.add(s.id));
     return { code: u.code, name: u.name, stores: own.map((s) => s.name) };
   });
