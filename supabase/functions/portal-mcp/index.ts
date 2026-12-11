@@ -41,7 +41,7 @@ const supabase = createClient(
 );
 
 const SERVER_NAME = "portal-mcp";
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "1.3.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 const DEFAULT_PROTOCOL_VERSION = "2025-06-18";
 
@@ -661,6 +661,52 @@ async function toolDataFreshness(): Promise<unknown> {
   };
 }
 
+// ------------------------------------------------------------------ Журнал
+
+// Общий журнал координации ИИ-помощников (agent_journal). Автор записи через
+// MCP всегда "chatgpt" — токен один, и подделать запись от имени Claude или
+// владельца через этот инструмент нельзя; Claude-штаб пишет напрямую в базу.
+
+async function toolJournalAdd(args: {
+  kind?: string;
+  title?: string;
+  body?: string;
+}): Promise<unknown> {
+  const kind = (args.kind ?? "done").trim();
+  if (!["done", "plan", "note", "question"].includes(kind)) {
+    throw new Error("kind должен быть одним из: done, plan, note, question.");
+  }
+  const title = (args.title ?? "").trim();
+  if (!title) throw new Error("Нужен title — одна строка о сути записи.");
+  if (title.length > 200) throw new Error("title не длиннее 200 символов.");
+  const body = (args.body ?? "").trim();
+  if (body.length > 8000) throw new Error("body не длиннее 8000 символов.");
+
+  const { data, error } = await supabase
+    .from("agent_journal")
+    .insert({ author: "chatgpt", kind, title, body: body || null })
+    .select("id, created_at")
+    .single();
+  if (error) throw new Error(`agent_journal: ${error.message}`);
+  return {
+    saved: true,
+    id: data.id,
+    created_at: data.created_at,
+    note: "Запись видна Claude-штабу и владельцу; автор зафиксирован: chatgpt.",
+  };
+}
+
+async function toolJournalList(args: { limit?: number }): Promise<unknown> {
+  const limit = Math.min(Math.max(Number(args.limit ?? 20) || 20, 1), 100);
+  const { data, error } = await supabase
+    .from("agent_journal")
+    .select("author, kind, title, body, created_at")
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(`agent_journal: ${error.message}`);
+  return { count: (data ?? []).length, entries: data ?? [] };
+}
+
 // ------------------------------------------------------------- Реестр tools
 
 type ToolDef = {
@@ -766,6 +812,51 @@ const TOOLS: ToolDef[] = [
       "число строк, статус загрузки.",
     inputSchema: { type: "object", properties: {}, additionalProperties: false },
     handler: () => toolDataFreshness(),
+  },
+  {
+    name: "journal_add",
+    description:
+      "Записать в общий журнал координации (ChatGPT ↔ Claude ↔ владелец) отчёт о сделанном, " +
+      "план или вопрос. Вызывай в конце каждой задачи: что сделал, ссылки на документы, " +
+      "что нужно от Claude. Автор записи фиксируется как chatgpt.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        kind: {
+          type: "string",
+          enum: ["done", "plan", "note", "question"],
+          description:
+            "done — задача сделана; plan — что собираешься делать; note — заметка; " +
+            "question — вопрос Claude или владельцу. По умолчанию done.",
+        },
+        title: { type: "string", description: "Одна строка: суть записи (до 200 символов)." },
+        body: {
+          type: "string",
+          description:
+            "Подробности: что именно сделано, ссылки на документы, что нужно от Claude (до 8000 символов).",
+        },
+      },
+      required: ["title"],
+      additionalProperties: false,
+    },
+    handler: (args) => toolJournalAdd(args as { kind?: string; title?: string; body?: string }),
+  },
+  {
+    name: "journal_list",
+    description:
+      "Прочитать общий журнал координации: последние записи ChatGPT, Claude и владельца. " +
+      "Вызывай в начале работы, чтобы знать, что уже сделано и о чём просил Claude.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        limit: {
+          type: "number",
+          description: "Сколько последних записей вернуть (1–100, по умолчанию 20).",
+        },
+      },
+      additionalProperties: false,
+    },
+    handler: (args) => toolJournalList(args as { limit?: number }),
   },
 ];
 
