@@ -3183,3 +3183,115 @@ h3 {
   }
 }
 
+/* Новости сети */
+.news-feed,
+.news-form {
+  display: grid;
+  gap: 12px;
+}
+
+.news-filters,
+.news-form-buttons {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.news-filters [aria-current="page"] {
+  border-color: var(--brand);
+  color: var(--brand);
+}
+
+.news-form label,
+.news-text {
+  display: grid;
+  min-width: 0;
+  gap: 4px;
+}
+
+.news-day h3 {
+  margin: 0 0 4px;
+  color: var(--muted);
+  font-size: 0.875rem;
+}
+
+.news-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.news-row {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: 8px;
+  padding: 10px 4px;
+  border-top: 1px solid var(--line);
+  color: var(--ink);
+  text-decoration: none;
+}
+
+a.news-row:hover strong {
+  text-decoration: underline;
+}
+
+.news-text {
+  overflow-wrap: anywhere;
+}
+
+.news-body,
+.news-meta {
+  color: var(--muted);
+  font-size: 0.8125rem;
+}
+
+.news-body {
+  white-space: pre-wrap;
+}
+
+.news-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.news-restaurant {
+  padding: 2px 6px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+
+.news-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 0.45em;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.news-dot-good {
+  background: var(--green);
+}
+
+.news-dot-warn {
+  background: var(--amber);
+}
+
+.news-dot-bad {
+  background: var(--danger);
+}
+
+@media (max-width: 520px) {
+  .news-row {
+    grid-template-columns: auto minmax(0, 1fr);
+  }
+
+  .news-meta {
+    grid-column: 2;
+    justify-content: flex-start;
+  }
+}
+
