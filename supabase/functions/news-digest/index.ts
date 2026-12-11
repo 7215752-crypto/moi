@@ -1,5 +1,6 @@
 // Ночной генератор ленты «Новости сети»: итог дня, минусовые остатки,
-// контроль дыр в данных. Запуск кроном в 04:30 UTC (после всех синков)
+// контроль дыр в данных, рекорды выручки и события разделов.
+// Запуск кроном в 04:30 UTC (после всех синков)
 // или вручную POST ?date=YYYY-MM-DD (отчётный день по Москве).
 // Авторизация: заголовок x-cron-secret = Vault cron_sync_secret.
 // Функция самодостаточна: хелперы продублированы из lib/news.ts и
@@ -47,24 +48,30 @@ const loadPageSize = 500;
 
 type DigestItem = {
   happened_on: string;
-  domain: "sales" | "stock" | "data";
+  domain: "sales" | "stock" | "data" | "meetings" | "docs" | "promo" | "tasks";
   severity: NewsSeverity;
   title: string;
   body: string;
   route?: string;
+  business_unit_id?: string | null;
   dedup_key: string;
 };
 
-async function writeNews(items: DigestItem[]) {
+async function writeNews(items: DigestItem[], ignoreDuplicates = false) {
   if (items.length === 0) return 0;
 
-  const { error } = await supabase.from("news_feed").upsert(
-    items.map((item) => ({ ...item, source: "news-digest" })),
-    { onConflict: "dedup_key" },
+  const { error, count } = await supabase.from("news_feed").upsert(
+    items.map((item) => ({
+      ...item,
+      route: item.route ?? null,
+      business_unit_id: item.business_unit_id ?? null,
+      source: "news-digest",
+    })),
+    { onConflict: "dedup_key", ignoreDuplicates, count: "exact" },
   );
 
   if (error) throw new Error(error.message);
-  return items.length;
+  return count ?? 0;
 }
 
 function deltaPercent(current: number | undefined, previous: number | undefined) {
@@ -240,6 +247,182 @@ async function dataGaps(asOf: Date) {
   return writeNews(probes.filter((item) => item !== null));
 }
 
+type RevenueHistory = {
+  business_unit_id: string | null;
+  revenue: number | null;
+  best_revenue: number | null;
+  best_date: string | null;
+  history_days: number;
+};
+
+async function records(day: string) {
+  const { data, error } = await supabase.rpc("daily_revenue_history", { p_day: day });
+  if (error) throw new Error(error.message);
+
+  const winners = ((data ?? []) as RevenueHistory[]).filter((row) =>
+    row.history_days >= 60 && row.revenue !== null && row.best_revenue !== null
+      && row.best_date !== null && row.revenue > row.best_revenue,
+  );
+  const ids = winners.flatMap(({ business_unit_id }) => business_unit_id ? [business_unit_id] : []);
+  const units = ids.length > 0
+    ? rows(await supabase.from("business_units").select("id, name").in("id", ids))
+    : [];
+  const names = new Map(units.map(({ id, name }) => [id, name]));
+
+  return writeNews(winners.map((row) => {
+    const id = row.business_unit_id;
+    const name = id === null ? "Сеть" : names.get(id);
+    if (!name) throw new Error(`Не найден ресторан ${id}`);
+
+    return {
+      happened_on: day,
+      domain: "sales",
+      severity: "good",
+      business_unit_id: id,
+      route: "/analytics",
+      dedup_key: `record_day:${id ?? "network"}:${day}`,
+      title: `Рекорд дня: ${name} — ${formatMoneyWhole(row.revenue)}`,
+      body: `Лучший день за ${row.history_days} дн. наблюдений. Прежний рекорд ${formatMoneyWhole(row.best_revenue)} от ${row.best_date}.`,
+    } satisfies DigestItem;
+  }));
+}
+
+const eventLimit = 20;
+
+function rows<T>(result: { data: T[] | null; error: { message: string } | null }): T[] {
+  if (result.error) throw new Error(result.error.message);
+  return result.data ?? [];
+}
+
+type PromotionEvent = {
+  id: string;
+  name: string;
+  mechanics: string | null;
+  starts_on: string;
+  ends_on: string;
+  promotion_scope: { business_unit_id: string }[];
+};
+
+function promoEvent(
+  day: string,
+  promo: PromotionEvent,
+  kind: "new" | "start" | "end",
+): DigestItem {
+  const titles = { new: "Новая акция", start: "Акция стартовала", end: "Акция завершилась" };
+
+  return {
+    happened_on: day,
+    domain: "promo",
+    severity: kind === "start" ? "good" : "info",
+    business_unit_id: promo.promotion_scope.length === 1
+      ? promo.promotion_scope[0].business_unit_id : null,
+    title: `${titles[kind]}: ${promo.name}`,
+    body: [promo.mechanics, `${promo.starts_on} — ${promo.ends_on}`].filter(Boolean).join("\n"),
+    route: "/promotions",
+    dedup_key: `promo_${kind}:${promo.id}`,
+  };
+}
+
+type TaskEvent = { id: string; title: string; due_on: string | null };
+
+function taskEvent(day: string, task: TaskEvent, kind: "new" | "done" | "overdue"): DigestItem {
+  const labels = {
+    new: { title: "Поручение", severity: "info" },
+    done: { title: "Выполнено", severity: "good" },
+    overdue: { title: "Просрочено", severity: "warn" },
+  } as const;
+
+  return {
+    happened_on: day,
+    domain: "tasks",
+    severity: labels[kind].severity,
+    title: `${labels[kind].title}: ${task.title}`,
+    body: `Срок: ${task.due_on ?? "не назначен"}`,
+    route: "/tasks",
+    dedup_key: `task_${kind}:${task.id}`,
+  };
+}
+
+async function overdueTasks(day: string, end: string) {
+  const batchSize = 100;
+  const items: DigestItem[] = [];
+
+  // Пропускаем уже опубликованные поручения до применения лимита ленты.
+  for (let offset = 0; items.length < eventLimit; offset += batchSize) {
+    const candidates = rows(await supabase.from("portal_tasks")
+      .select("id, title, due_on")
+      .eq("status", "open")
+      .lte("due_on", day)
+      .lt("created_at", end)
+      .order("due_on")
+      .order("id")
+      .range(offset, offset + batchSize - 1));
+
+    if (!candidates.length) break;
+
+    const events = candidates.map((task) => taskEvent(day, task, "overdue"));
+    const published = new Set(rows(await supabase.from("news_feed").select("dedup_key")
+      .in("dedup_key", events.map((event) => event.dedup_key))).map((row) => row.dedup_key));
+
+    items.push(...events.filter((event) => !published.has(event.dedup_key))
+      .slice(0, eventLimit - items.length));
+
+    if (candidates.length < batchSize) break;
+  }
+
+  return items;
+}
+
+async function sectionEvents(day: string) {
+  const start = new Date(`${day}T00:00:00+03:00`).toISOString();
+  const end = new Date(`${shiftDate(day, 1)}T00:00:00+03:00`).toISOString();
+  const promotionFields = "id, name, mechanics, starts_on, ends_on, promotion_scope(business_unit_id)";
+  const taskFields = "id, title, due_on";
+
+  const [meetings, docs, newPromos, starts, ends, newTasks, doneTasks, overdue] = await Promise.all([
+    supabase.from("meetings").select("id, title, held_on")
+      .gte("created_at", start).lt("created_at", end)
+      .order("created_at", { ascending: false }).order("id").limit(eventLimit),
+    supabase.from("company_docs").select("id, title, kind").eq("is_active", true)
+      .gte("created_at", start).lt("created_at", end)
+      .order("created_at", { ascending: false }).order("id").limit(eventLimit),
+    supabase.from("promotions").select(promotionFields)
+      .gte("created_at", start).lt("created_at", end)
+      .order("created_at", { ascending: false }).order("id").limit(eventLimit),
+    supabase.from("promotions").select(promotionFields).eq("is_active", true)
+      .eq("starts_on", day).order("id").limit(eventLimit),
+    supabase.from("promotions").select(promotionFields).eq("is_active", true)
+      .eq("ends_on", day).order("id").limit(eventLimit),
+    supabase.from("portal_tasks").select(taskFields)
+      .gte("created_at", start).lt("created_at", end)
+      .order("created_at", { ascending: false }).order("id").limit(eventLimit),
+    supabase.from("portal_tasks").select(taskFields)
+      .gte("done_at", start).lt("done_at", end)
+      .order("done_at", { ascending: false }).order("id").limit(eventLimit),
+    overdueTasks(day, end),
+  ]);
+
+  const items: DigestItem[] = [
+    ...rows(meetings).map((meeting): DigestItem => ({
+      happened_on: day, domain: "meetings", severity: "info", route: "/meetings",
+      title: `Встреча: ${meeting.title}`, body: `Дата встречи: ${meeting.held_on}`,
+      dedup_key: `meeting:${meeting.id}`,
+    })),
+    ...rows(docs).map((doc): DigestItem => ({
+      happened_on: day, domain: "docs", severity: "info", route: "/docs",
+      title: `Документ: ${doc.title}`, body: doc.kind, dedup_key: `doc:${doc.id}`,
+    })),
+    ...rows(newPromos).map((promo) => promoEvent(day, promo, "new")),
+    ...rows(starts).map((promo) => promoEvent(day, promo, "start")),
+    ...rows(ends).map((promo) => promoEvent(day, promo, "end")),
+    ...rows(newTasks).map((task) => taskEvent(day, task, "new")),
+    ...rows(doneTasks).map((task) => taskEvent(day, task, "done")),
+    ...overdue,
+  ];
+
+  return writeNews(items, true);
+}
+
 function validDate(value: string) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(value) || value.startsWith("0000")) return false;
   const parsed = new Date(value + "T00:00:00Z");
@@ -289,11 +472,13 @@ Deno.serve(async (request) => {
     ? new Date(`${shiftDate(day, 1)}T04:30:00Z`)
     : now;
 
-  const names = ["daily_results", "stock_alerts", "data_gaps"];
+  const names = ["daily_results", "stock_alerts", "data_gaps", "records", "section_events"];
   const results = await Promise.allSettled([
     dailyResults(day),
     stockAlerts(override ?? moscowDate(now)),
     dataGaps(asOf),
+    records(day),
+    sectionEvents(day),
   ]);
 
   const modules = Object.fromEntries(results.map((result, index) => {
