@@ -4,11 +4,13 @@ import {
   DashboardSignals,
   DashboardSignalsFallback,
 } from "@/components/dashboard-signals";
+import { DashboardTicker } from "@/components/dashboard-ticker";
 import { NewsFeed } from "@/components/news-feed";
 import { SiteHeader } from "@/components/site-header";
 import { StatusBadge } from "@/components/status-badge";
 import { requireUser } from "@/lib/auth";
 import { formatDate, formatMoney, formatShortDate } from "@/lib/format";
+import { moscowDate } from "@/lib/news";
 
 type PayrollPeriod = {
   id: string;
@@ -40,8 +42,8 @@ export default async function DashboardPage({ searchParams }: {
   const { supabase, profile } = await requireUser();
   const { restaurant } = await searchParams;
 
-  // «Сигналы дня»: один запрос на весь блок. then() запускает его сразу,
-  // параллельно остальным; карточки дорисуются, когда база посчитает.
+  // Один запрос на тикер и «Сигналы дня». then() запускает его сразу,
+  // параллельно остальным; блоки дорисуются, когда база посчитает.
   const isAdmin = ["owner", "accountant"].includes(profile.role);
   const summaryRequest =
     isAdmin || profile.role === "manager"
@@ -106,35 +108,21 @@ export default async function DashboardPage({ searchParams }: {
     );
   }
 
-  const today = new Date();
+  const today = moscowDate();
 
   return (
     <div className="app-shell">
       <SiteHeader profile={profile} />
 
-      <main className="page-container">
-        <section className="portal-intro">
-          <div>
-            <p className="eyebrow">MOI Group</p>
-            <h1>Портал для менеджеров</h1>
-            <p>
-              Планирование выручки, расчёт зарплаты и быстрый анализ товаров
-              в одном рабочем пространстве.
-            </p>
-          </div>
+      <Suspense fallback={<div className="dashboard-ticker-placeholder" aria-hidden="true" />}>
+        <DashboardTicker request={summaryRequest} supabase={supabase} />
+      </Suspense>
 
-          <div className="portal-date">
-            <span>Сегодня</span>
-            <strong>
-              {new Intl.DateTimeFormat("ru-RU", {
-                day: "2-digit",
-                month: "long",
-                year: "numeric",
-                timeZone: "Europe/Moscow",
-              }).format(today)}
-            </strong>
-          </div>
-        </section>
+      <main className="page-container dashboard-edition">
+        <header className="dashboard-edition-date">
+          <h1>Обзор сети</h1>
+          <time dateTime={today}>{formatDate(today)}</time>
+        </header>
 
         {summaryRequest && (
           <section className="signals">
